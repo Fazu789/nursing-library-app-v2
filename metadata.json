@@ -1,0 +1,6 @@
+{
+  "name": "Nursing Library",
+  "description": "Digital nursing education platform for students, educators, and healthcare professionals featuring textbooks, research papers, clinical resources, and interactive MCQs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

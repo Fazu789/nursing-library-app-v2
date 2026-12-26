@@ -1,0 +1,121 @@
+{
+  "version": "1.0",
+  "entities": {
+    "User": {
+      "collection": "users",
+      "fields": {
+        "id": { "type": "string" },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["Student", "Teacher/Educator", "Administrator"] },
+        "course": { "type": "string" },
+        "institution": { "type": "string" },
+        "semesterOrYear": { "type": "number" },
+        "registrationDateTime": { "type": "string" },
+        "registeredAtMillis": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "isEmailVerified": { "type": "boolean" },
+        "bookmarkedBookIds": { "type": "array", "items": "string" }
+      }
+    },
+    "AdminNotification": {
+      "collection": "admin_notifications",
+      "fields": {
+        "id": { "type": "string" },
+        "recipient": { "type": "string" },
+        "subject": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userRole": { "type": "string" },
+        "registrationDate": { "type": "string" },
+        "createdAt": { "type": "timestamp" },
+        "status": { "type": "string" }
+      }
+    },
+    "ResearchPaper": {
+      "collection": "research_papers",
+      "fields": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "authors": { "type": "string" },
+        "publicationYear": { "type": "number" },
+        "researchType": { "type": "string", "enum": ["SYSTEMATIC_REVIEW", "ORIGINAL_STUDY", "CLINICAL_TRIAL", "LITERATURE_REVIEW", "CASE_STUDY", "EVIDENCE_BASED_PRACTICE", "THESIS_DISSERTATION"] },
+        "subject": { "type": "string" },
+        "journal": { "type": "string" },
+        "doi": { "type": "string" },
+        "evidenceLevel": { "type": "string" },
+        "abstractText": { "type": "string" },
+        "keywords": { "type": "array", "items": "string" },
+        "keyFindings": { "type": "array", "items": "string" },
+        "clinicalImplication": { "type": "string" },
+        "pdfUrl": { "type": "string" },
+        "status": { "type": "string", "enum": ["DRAFT", "PUBLISHED"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    },
+    "UserFeedback": {
+      "collection": "user_feedback",
+      "fields": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["MISSING_BOOK", "SUGGESTION"] },
+        "title": { "type": "string" },
+        "author": { "type": "string" },
+        "subject": { "type": "string" },
+        "semester": { "type": "number" },
+        "category": { "type": "string", "enum": ["App Improvement", "Content Improvement", "Other"] },
+        "description": { "type": "string" },
+        "submittedByUid": { "type": "string" },
+        "submittedByName": { "type": "string" },
+        "submittedByRole": { "type": "string", "enum": ["STUDENT", "TEACHER"] },
+        "status": { "type": "string", "enum": ["PENDING", "UNDER_REVIEW", "RESOLVED", "REJECTED"] },
+        "adminRemarks": { "type": "string" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    },
+    "SyllabusEntry": {
+      "collection": "syllabus",
+      "fields": {
+        "id": { "type": "string" },
+        "programme": { "type": "string", "enum": ["BSC", "MSC", "NP"] },
+        "semester": { "type": "number" },
+        "academicYear": { "type": "number" },
+        "specialty": { "type": "string" },
+        "termLabel": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "pdfUrl": { "type": "string" },
+        "status": { "type": "string", "enum": ["DRAFT", "PUBLISHED"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    },
+    "SocialMediaConfig": {
+      "collection": "app_config",
+      "documentId": "social_media",
+      "fields": {
+        "instagramUrl": { "type": "string" },
+        "instagramEnabled": { "type": "boolean" },
+        "whatsappUrl": { "type": "string" },
+        "whatsappEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    },
+    "MaintenanceConfig": {
+      "collection": "app_config",
+      "documentId": "maintenance",
+      "fields": {
+        "isEnabled": { "type": "boolean" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "expectedCompletionTime": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "nursing-library-registration-email-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Free-tier Cloudflare Worker delivering new-user registration Gmail notifications for Nursing Library (Firebase Spark plan compatible).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}

@@ -1,0 +1,1527 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // AUTHENTICATION & ACCESS CONTROL HELPER FUNCTIONS
+    // -------------------------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    /**
+     * Verified Administrator Check:
+     * Grants admin access strictly to authenticated accounts whose /users/{userId}
+     * profile has role in ['ADMIN', 'Administrator'] and isActive == true.
+     *
+     * Note: Public registration (isValidRegistration) and user self-updates
+     * (hasOnlyAllowedUserUpdateFields) strictly forbid assigning or updating role/isActive.
+     * Only an existing active Administrator can promote or demote roles via isValidAdminUserUpdate.
+     */
+    function isNotDeactivated() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        (
+          'isActive' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+        );
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ADMIN', 'Administrator'] &&
+        'isActive' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true;
+    }
+
+    /**
+     * Global Maintenance Mode Check (/app_config/maintenance):
+     * - Returns true strictly when /app_config/maintenance exists and isEnabled == true.
+     * - Defaults safely to false (OFF) when the document is missing or isEnabled != true.
+     * - Never blocks verified active Administrators (isAdmin() always short-circuits first).
+     */
+    function isMaintenanceModeActive() {
+      return exists(/databases/$(database)/documents/app_config/maintenance) &&
+        'isEnabled' in get(/databases/$(database)/documents/app_config/maintenance).data &&
+        get(/databases/$(database)/documents/app_config/maintenance).data.isEnabled == true;
+    }
+
+    function isNotUnderMaintenance() {
+      return !isMaintenanceModeActive();
+    }
+
+    /**
+     * Strict Allowlist for User Self-Updates (Edit Profile & Learning Progress):
+     * Enforces request.resource.data.diff(resource.data).affectedKeys().hasOnly([...])
+     * ONLY these authorized profile fields and learning progress fields may be updated by students/educators.
+     * All system and identity fields (role, email, id, isActive, registeredAtMillis,
+     * registrationDateTime, joinedDate, isEmailVerified) are strictly IMMUTABLE for clients.
+     */
+    function hasOnlyAllowedUserUpdateFields() {
+      return resource.data.isActive == true &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'fullName',
+          'institution',
+          'course',
+          'semesterOrYear',
+          'photoUrl',
+          'bookmarkedBookIds',
+          'savedPaperIds',
+          'savedMaterialIds',
+          'readingHistory',
+          'quizHistory',
+          'solvedMcqCount',
+          'studyStreakDays',
+          'hoursLogged'
+        ]) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['fullName']) ||
+          (request.resource.data.fullName is string && request.resource.data.fullName.size() > 0 && request.resource.data.fullName.size() <= 100)) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['institution']) ||
+          (request.resource.data.institution is string && request.resource.data.institution.size() <= 150)) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['course']) ||
+          (request.resource.data.course is string && request.resource.data.course.size() <= 100)) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['semesterOrYear']) ||
+          (request.resource.data.semesterOrYear is int && request.resource.data.semesterOrYear >= 1 && request.resource.data.semesterOrYear <= 8)) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['photoUrl']) ||
+          (request.resource.data.photoUrl == null || (request.resource.data.photoUrl is string && request.resource.data.photoUrl.size() <= 2000))) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['bookmarkedBookIds']) || request.resource.data.bookmarkedBookIds is list) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['savedPaperIds']) || request.resource.data.savedPaperIds is list) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['savedMaterialIds']) || request.resource.data.savedMaterialIds is list) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['readingHistory']) || request.resource.data.readingHistory is list) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['quizHistory']) || request.resource.data.quizHistory is list) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['solvedMcqCount']) || request.resource.data.solvedMcqCount is int) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['studyStreakDays']) || request.resource.data.studyStreakDays is int) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hoursLogged']) || request.resource.data.hoursLogged is number);
+    }
+
+    /**
+     * Validates new user registration document schema against NursingModels.kt / NursingRepository.kt
+     * Enforces keys().hasOnly([...]) and keys().hasAll([...]) matching fields of buildUserMap.
+     */
+    function isValidRegistration(userId) {
+      return isOwner(userId) &&
+        'email' in request.auth.token &&
+        request.auth.token.email != null &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.id == userId &&
+        request.resource.data.role in ['STUDENT', 'TEACHER', 'Student', 'Teacher/Educator'] &&
+        !(request.resource.data.role in ['ADMIN', 'Administrator', 'admin']) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'email', 'fullName', 'role', 'course', 'institution',
+          'semesterOrYear', 'isEmailVerified', 'joinedDate',
+          'registrationDateTime', 'registeredAtMillis',
+          'bookmarkedBookIds', 'savedPaperIds', 'savedMaterialIds',
+          'readingHistory', 'quizHistory', 'solvedMcqCount',
+          'studyStreakDays', 'hoursLogged', 'isActive',
+          'photoUrl'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'id', 'email', 'fullName', 'role', 'course', 'institution',
+          'semesterOrYear', 'isEmailVerified', 'joinedDate',
+          'registrationDateTime', 'registeredAtMillis',
+          'bookmarkedBookIds', 'savedPaperIds', 'savedMaterialIds',
+          'readingHistory', 'quizHistory', 'solvedMcqCount',
+          'studyStreakDays', 'hoursLogged', 'isActive'
+        ]) &&
+        request.resource.data.fullName is string &&
+        request.resource.data.fullName.size() > 0 &&
+        request.resource.data.course is string &&
+        request.resource.data.institution is string &&
+        request.resource.data.semesterOrYear is int &&
+        request.resource.data.semesterOrYear >= 1 &&
+        request.resource.data.semesterOrYear <= 8 &&
+        request.resource.data.isEmailVerified is bool &&
+        request.resource.data.joinedDate is string &&
+        request.resource.data.registrationDateTime is string &&
+        request.resource.data.registeredAtMillis is int &&
+        request.resource.data.bookmarkedBookIds is list &&
+        request.resource.data.savedPaperIds is list &&
+        request.resource.data.savedMaterialIds is list &&
+        request.resource.data.readingHistory is list &&
+        request.resource.data.quizHistory is list &&
+        request.resource.data.solvedMcqCount is int &&
+        request.resource.data.studyStreakDays is int &&
+        request.resource.data.hoursLogged is number &&
+        request.resource.data.isActive == true &&
+        (!('photoUrl' in request.resource.data) || request.resource.data.photoUrl == null || (request.resource.data.photoUrl is string && request.resource.data.photoUrl.size() <= 2000));
+    }
+
+    /**
+     * Authorized Administrator User Account Management:
+     * - Verified admins can update ONLY user role (STUDENT, TEACHER, ADMIN) and status (isActive).
+     * - Prevents admins from self-demoting or deactivating their own active admin session.
+     * - Protects privileged ADMIN/Administrator accounts from having isActive changed
+     *   (disable or re-enable) directly via client updates.
+     * - Protects all other profile and immutable system identity fields.
+     */
+    function isValidAdminUserUpdate(userId) {
+      return isAdmin() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'isActive']) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) ||
+          request.resource.data.role in ['STUDENT', 'TEACHER', 'ADMIN']) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isActive']) ||
+          (request.resource.data.isActive is bool &&
+            !(resource.data.role in ['ADMIN', 'Administrator']))) &&
+        (request.auth.uid != userId || (
+          request.resource.data.role == 'ADMIN' &&
+          request.resource.data.isActive == true
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. USER PROFILES: /users/{userId}
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      // Individual users read only their own profile (preserved for auth/role verification);
+      // Verified Administrators read all user profiles
+      allow read: if isOwner(userId) || isAdmin();
+
+      // Public registration: strictly validated schema, authenticated email matching, zero admin creation;
+      // Blocked for non-admins during Maintenance Mode
+      allow create: if isNotUnderMaintenance() && isValidRegistration(userId);
+
+      // Updates:
+      // - Administrator: Verified admins retain role & status management even during Maintenance Mode
+      // - Normal user: Strictly restricted to authorized profile/learning fields when NOT under maintenance
+      allow update: if (isAdmin() && isValidAdminUserUpdate(userId)) || (isOwner(userId) && isNotUnderMaintenance() && hasOnlyAllowedUserUpdateFields());
+
+      // Deletion: Client-side user deletion is prohibited (deactivate via isActive = false instead;
+      // prevents bypassing self-demotion or last-admin safeguards via profile deletion).
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. PRIVATE ADMIN REGISTRY: /admins/{userId}
+    // All client operations are DENIED.
+    // Documents are created exclusively via Firebase Console or Firebase Admin SDK.
+    // -------------------------------------------------------------------------
+    match /admins/{userId} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. CURRICULUM BOOKS & CATEGORIES: /books/{bookId} and /categories/{categoryId}
+    // Public read access for students, educators, and scholars.
+    // Writes restricted exclusively to verified administrators.
+    // -------------------------------------------------------------------------
+    match /books/{bookId} {
+      allow read: if isAdmin() || isNotUnderMaintenance();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /categories/{categoryId} {
+      allow read: if isAdmin() || isNotUnderMaintenance();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. ADMIN NOTIFICATION LOGS: /admin_notifications/{notifId}
+    // Read: Only verified administrators.
+    // Client write: Strictly DENIED for all client apps (prevents notification forging).
+    // Writes occur exclusively via trusted server Cloud Functions using Firebase Admin SDK.
+    // -------------------------------------------------------------------------
+    match /admin_notifications/{notifId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    /**
+     * Educator Material Submission Validation:
+     * 1. The user must be authenticated with role 'TEACHER' or 'Teacher/Educator' and isActive == true.
+     * 2. Status must strictly be 'PENDING'.
+     * 3. SubmittedByRole must match educator role.
+     * 4. Title, author, suggestedCategory, assignedSemesters, and extractedCaption are validated.
+     */
+    function isEducator() {
+      return isAuthenticated() && (
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['TEACHER', 'Teacher/Educator'] &&
+        'isActive' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+      );
+    }
+
+    function isValidEducatorSubmission(resourceId) {
+      return isEducator() &&
+        request.resource.data.status == 'PENDING' &&
+        request.resource.data.submittedByRole in ['TEACHER', 'Teacher/Educator'] &&
+        request.resource.data.id == resourceId &&
+        request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 200 &&
+        request.resource.data.author is string && request.resource.data.author.size() <= 100 &&
+        request.resource.data.suggestedCategory is string &&
+        request.resource.data.assignedSemesters is list &&
+        request.resource.data.assignedSemesters.size() > 0 &&
+        request.resource.data.assignedSemesters.size() <= 8 &&
+        request.resource.data.assignedSemesters.hasOnly([1, 2, 3, 4, 5, 6, 7, 8]) &&
+        request.resource.data.extractedCaption is string && request.resource.data.extractedCaption.size() <= 2000;
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. EDUCATOR PENDING RESOURCE SUBMISSIONS: /pending_resources/{resourceId}
+    // Read: Only verified administrators (Students & Teachers strictly denied).
+    // Client create: Restricted to verified educators for curriculum submissions.
+    // Update: Restricted exclusively to verified administrators (Approve/Reject).
+    // Delete: Strictly prohibited (preserve audit trail using APPROVED/REJECTED status).
+    // -------------------------------------------------------------------------
+    match /pending_resources/{resourceId} {
+      allow get, list: if isAdmin();
+      allow create: if isNotUnderMaintenance() && isValidEducatorSubmission(resourceId);
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. RESEARCH PAPERS CATALOG: /research_papers/{paperId}
+    // Read / Query:
+    //   - Verified active administrators can read & list all papers (DRAFT + PUBLISHED).
+    //   - Authenticated active students/teachers can read & list ONLY PUBLISHED papers.
+    //   - Collection list queries by non-admins MUST filter where status == 'PUBLISHED'.
+    // Write / Delete:
+    //   - Restricted exclusively to verified active administrators.
+    //   - Enforces stable ID format, strict schema, HTTPS PDF URL validation,
+    //     server timestamp integrity, and immutable createdBy / createdAt metadata.
+    // -------------------------------------------------------------------------
+    function isValidResearchPaperId(paperId) {
+      return paperId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidOptionalResearchPdfUrl(data) {
+      return !('pdfUrl' in data) ||
+        data.pdfUrl == null ||
+        (data.pdfUrl is string &&
+         data.pdfUrl.size() > 8 &&
+         data.pdfUrl.size() <= 2000 &&
+         data.pdfUrl.matches('^https://[^\\s]+$'));
+    }
+
+    function isValidOptionalDoi(data) {
+      return !('doi' in data) ||
+        data.doi == null ||
+        (data.doi is string && data.doi.size() <= 150);
+    }
+
+    function isValidOptionalDriveSourceType(data) {
+      return !('sourceType' in data) ||
+        data.sourceType == null ||
+        data.sourceType in ['CATALOG', 'GOOGLE_DRIVE', 'DIRECT_URL'];
+    }
+
+    function isValidOptionalDriveSourceUrl(data) {
+      return !('sourceUrl' in data) ||
+        data.sourceUrl == null ||
+        (data.sourceUrl is string &&
+         data.sourceUrl.size() > 8 &&
+         data.sourceUrl.size() <= 2000 &&
+         data.sourceUrl.matches('^https://[^\\s]+$'));
+    }
+
+    function isValidOptionalDriveFileId(data) {
+      return !('driveFileId' in data) ||
+        data.driveFileId == null ||
+        (data.driveFileId is string &&
+         data.driveFileId.matches('^[A-Za-z0-9_-]{10,128}$'));
+    }
+
+    function isValidOptionalLanguage(data) {
+      return !('language' in data) ||
+        data.language == null ||
+        (data.language is string && data.language.size() <= 60);
+    }
+
+    function isValidOptionalPdfVerificationStatus(data) {
+      return !('verificationStatus' in data) ||
+        data.verificationStatus == null ||
+        data.verificationStatus in [
+          'UNVERIFIED',
+          'INVALID_LINK',
+          'LINK_FORMAT_VALID',
+          'ACCESSIBILITY_PENDING',
+          'PDF_VERIFIED',
+          'ACCESS_DENIED',
+          'DOWNLOAD_RESTRICTED',
+          'LINK_NOT_FOUND',
+          'QUOTA_EXCEEDED',
+          'TEMPORARY_ERROR',
+          'UNSUPPORTED_RESPONSE'
+        ];
+    }
+
+    function isValidOptionalIsPublished(data) {
+      return !('isPublished' in data) ||
+        data.isPublished == null ||
+        data.isPublished is bool;
+    }
+
+    function isValidResearchPaperSchema(paperId) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'id', 'title', 'authors', 'publicationYear', 'researchType',
+          'subject', 'journal', 'evidenceLevel', 'abstractText',
+          'keywords', 'keyFindings', 'clinicalImplication',
+          'status', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'authors', 'publicationYear', 'researchType',
+          'subject', 'journal', 'doi', 'evidenceLevel', 'abstractText',
+          'keywords', 'keyFindings', 'clinicalImplication', 'pdfUrl',
+          'sourceType', 'sourceUrl', 'driveFileId', 'language',
+          'verificationStatus', 'isPublished',
+          'status', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == paperId &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 300 &&
+        data.authors is string && data.authors.size() > 0 && data.authors.size() <= 300 &&
+        data.publicationYear is int && data.publicationYear >= 1900 && data.publicationYear <= 2100 &&
+        data.researchType in [
+          'SYSTEMATIC_REVIEW',
+          'ORIGINAL_STUDY',
+          'CLINICAL_TRIAL',
+          'LITERATURE_REVIEW',
+          'CASE_STUDY',
+          'EVIDENCE_BASED_PRACTICE',
+          'THESIS_DISSERTATION'
+        ] &&
+        data.subject is string && data.subject.size() > 0 && data.subject.size() <= 150 &&
+        data.journal is string && data.journal.size() > 0 && data.journal.size() <= 200 &&
+        data.evidenceLevel is string && data.evidenceLevel.size() > 0 && data.evidenceLevel.size() <= 150 &&
+        data.abstractText is string && data.abstractText.size() > 0 && data.abstractText.size() <= 5000 &&
+        data.keywords is list && data.keywords.size() <= 20 &&
+        data.keyFindings is list && data.keyFindings.size() <= 20 &&
+        data.clinicalImplication is string && data.clinicalImplication.size() <= 2000 &&
+        data.status in ['DRAFT', 'PUBLISHED'] &&
+        data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isValidOptionalDoi(data) &&
+        isValidOptionalResearchPdfUrl(data) &&
+        isValidOptionalDriveSourceType(data) &&
+        isValidOptionalDriveSourceUrl(data) &&
+        isValidOptionalDriveFileId(data) &&
+        isValidOptionalLanguage(data) &&
+        isValidOptionalPdfVerificationStatus(data) &&
+        isValidOptionalIsPublished(data);
+    }
+
+    match /research_papers/{paperId} {
+      allow get: if isAdmin() || (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.status == 'PUBLISHED');
+      allow list: if isAdmin() || (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.status == 'PUBLISHED');
+      allow create: if isAdmin() &&
+        isValidResearchPaperId(paperId) &&
+        isValidResearchPaperSchema(paperId) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidResearchPaperId(paperId) &&
+        isValidResearchPaperSchema(paperId) &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time;
+      allow delete: if isAdmin() && isValidResearchPaperId(paperId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. USER BOOK REQUESTS & SUGGESTIONS: /user_feedback/{feedbackId}
+    // Read / Query:
+    //   - Verified active administrators can read & list all requests.
+    //   - Authenticated active users can read & list ONLY their own records
+    //     (resource.data.submittedByUid == request.auth.uid).
+    // Create:
+    //   - Restricted to authenticated, active STUDENT and TEACHER accounts.
+    //   - Enforces submittedByUid == request.auth.uid, status == 'PENDING',
+    //     matching submittedByRole, type-specific required fields,
+    //     null adminRemarks, and server timestamps (request.time).
+    // Update:
+    //   - Restricted exclusively to verified active administrators.
+    //   - Only 'status', 'adminRemarks', and 'updatedAt' may change;
+    //     submitter identity, content fields, and createdAt remain immutable.
+    // Delete:
+    //   - Disabled to preserve feedback audit trail.
+    // -------------------------------------------------------------------------
+    function isActiveStudentOrTeacher() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        'isActive' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true &&
+        'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['STUDENT', 'TEACHER', 'Student', 'Teacher/Educator'];
+    }
+
+    function matchesCallerStudentOrTeacherRole(claimedRole) {
+      let userRole = get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      return (claimedRole == 'STUDENT' && userRole in ['STUDENT', 'Student']) ||
+        (claimedRole == 'TEACHER' && userRole in ['TEACHER', 'Teacher/Educator']);
+    }
+
+    function isValidUserFeedbackId(feedbackId) {
+      return feedbackId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidUserFeedbackCreate(feedbackId) {
+      let data = request.resource.data;
+      return isActiveStudentOrTeacher() &&
+        isValidUserFeedbackId(feedbackId) &&
+        data.keys().hasAll([
+          'id', 'type', 'title', 'description',
+          'submittedByUid', 'submittedByName', 'submittedByRole',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'type', 'title', 'author', 'subject', 'semester', 'category',
+          'description', 'submittedByUid', 'submittedByName', 'submittedByEmail', 'submittedByRole',
+          'status', 'adminRemarks', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == feedbackId &&
+        data.type in ['MISSING_BOOK', 'SUGGESTION'] &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 250 &&
+        data.submittedByUid == request.auth.uid &&
+        data.submittedByName is string && data.submittedByName.size() > 0 && data.submittedByName.size() <= 150 &&
+        (!('submittedByEmail' in data) ||
+          data.submittedByEmail == null ||
+          (data.submittedByEmail is string &&
+            data.submittedByEmail.size() > 0 &&
+            data.submittedByEmail.size() <= 200 &&
+            'email' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+            data.submittedByEmail == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.email)) &&
+        data.submittedByRole in ['STUDENT', 'TEACHER'] &&
+        matchesCallerStudentOrTeacherRole(data.submittedByRole) &&
+        data.status == 'PENDING' &&
+        (!('adminRemarks' in data) || data.adminRemarks == null) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time &&
+        data.description is string &&
+        data.description.size() <= 2000 &&
+        (
+          (
+            data.type == 'MISSING_BOOK' &&
+            'subject' in data &&
+            data.subject is string &&
+            data.subject.size() > 0 &&
+            data.subject.size() <= 150 &&
+            (!('author' in data) || data.author == null || (data.author is string && data.author.size() <= 200)) &&
+            (!('semester' in data) || data.semester == null || (data.semester is int && data.semester >= 1 && data.semester <= 8)) &&
+            (!('category' in data) || data.category == null)
+          ) ||
+          (
+            data.type == 'SUGGESTION' &&
+            'category' in data &&
+            data.category in ['App Improvement', 'Feature Request', 'Content Improvement', 'Feedback', 'Other'] &&
+            data.description.size() > 0 &&
+            (!('subject' in data) || data.subject == null) &&
+            (!('author' in data) || data.author == null) &&
+            (!('semester' in data) || data.semester == null)
+          )
+        );
+    }
+
+    function isValidUserFeedbackAdminUpdate() {
+      let data = request.resource.data;
+      return data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminRemarks', 'updatedAt']) &&
+        data.status in ['PENDING', 'REVIEWED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'RESOLVED'] &&
+        (!('adminRemarks' in data) || data.adminRemarks == null || (data.adminRemarks is string && data.adminRemarks.size() <= 1000)) &&
+        data.updatedAt == request.time;
+    }
+
+    match /user_feedback/{feedbackId} {
+      allow get, list: if isAdmin() ||
+        (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.submittedByUid == request.auth.uid);
+      allow create: if isNotUnderMaintenance() && isValidUserFeedbackCreate(feedbackId);
+      allow update: if isAdmin() && isValidUserFeedbackAdminUpdate();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. SYLLABUS CATALOG: /syllabus/{syllabusId}
+    // Read / Query:
+    //   - Verified active administrators can read & list all entries (DRAFT + PUBLISHED).
+    //   - Authenticated active students/teachers can read & list ONLY PUBLISHED entries.
+    //   - Collection list queries by non-admins MUST filter where status == 'PUBLISHED'.
+    // Write / Delete:
+    //   - Restricted exclusively to verified active administrators.
+    //   - Validates programme ('BSC' with semester 1..8, 'MSC' with academicYear 1..2,
+    //     or 'NP' with configurable non-empty specialty), HTTPS PDF URL, server timestamps,
+    //     and immutable createdBy / createdAt metadata.
+    // -------------------------------------------------------------------------
+    function isValidSyllabusId(syllabusId) {
+      return syllabusId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidOptionalSyllabusPdfUrl(data) {
+      return !('pdfUrl' in data) ||
+        data.pdfUrl == null ||
+        (data.pdfUrl is string &&
+         data.pdfUrl.size() > 8 &&
+         data.pdfUrl.size() <= 2000 &&
+         data.pdfUrl.matches('^https://[^\\s]+$'));
+    }
+
+    function isValidOptionalSyllabusDescription(data) {
+      return !('description' in data) ||
+        data.description == null ||
+        (data.description is string && data.description.size() <= 2000);
+    }
+
+    function isValidOptionalSyllabusTermLabel(data) {
+      return !('termLabel' in data) ||
+        data.termLabel == null ||
+        (data.termLabel is string && data.termLabel.size() <= 80);
+    }
+
+    function isValidSyllabusProgrammeFields(data) {
+      return (
+        data.programme == 'BSC' &&
+        'semester' in data &&
+        data.semester is int &&
+        data.semester >= 1 &&
+        data.semester <= 8 &&
+        (!('academicYear' in data) || data.academicYear == null) &&
+        (!('specialty' in data) || data.specialty == null || data.specialty == '')
+      ) || (
+        data.programme == 'MSC' &&
+        'academicYear' in data &&
+        data.academicYear is int &&
+        data.academicYear in [1, 2] &&
+        (!('semester' in data) || data.semester == null) &&
+        (!('specialty' in data) || data.specialty == null || (data.specialty is string && data.specialty.size() <= 150))
+      ) || (
+        data.programme == 'NP' &&
+        (!('semester' in data) || data.semester == null) &&
+        (!('academicYear' in data) || data.academicYear == null) &&
+        'specialty' in data &&
+        data.specialty is string &&
+        data.specialty.size() > 0 &&
+        data.specialty.size() <= 150
+      );
+    }
+
+    function isValidOptionalSyllabusString(data, fieldName, maxLen) {
+      return !(fieldName in data) ||
+        data[fieldName] == null ||
+        (data[fieldName] is string && data[fieldName].size() <= maxLen);
+    }
+
+    function isValidOptionalSyllabusSemesters(data) {
+      return !('semesters' in data) ||
+        data.semesters == null ||
+        (data.semesters is list &&
+         data.semesters.size() <= 8 &&
+         data.semesters.hasOnly([1, 2, 3, 4, 5, 6, 7, 8]));
+    }
+
+    function isValidOptionalSyllabusProvenance(data) {
+      return !('provenance' in data) ||
+        data.provenance == null ||
+        data.provenance in [
+          'UNSPECIFIED',
+          'OFFICIAL_INC',
+          'UNIVERSITY_SPECIFIC',
+          'UNOFFICIAL_OUTLINE'
+        ];
+    }
+
+    function isValidSyllabusSchema(syllabusId) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'id', 'programme', 'title', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'programme', 'semester', 'semesters', 'academicYear', 'specialty', 'termLabel',
+          'course', 'university', 'academicSession', 'subject', 'provenance', 'language',
+          'sourceType', 'sourceUrl', 'driveFileId', 'verificationStatus', 'isPublished',
+          'title', 'description', 'pdfUrl', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == syllabusId &&
+        data.programme in ['BSC', 'MSC', 'NP'] &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 300 &&
+        isValidOptionalSyllabusDescription(data) &&
+        isValidOptionalSyllabusTermLabel(data) &&
+        isValidOptionalSyllabusPdfUrl(data) &&
+        isValidOptionalSyllabusString(data, 'course', 150) &&
+        isValidOptionalSyllabusString(data, 'university', 200) &&
+        isValidOptionalSyllabusString(data, 'academicSession', 80) &&
+        isValidOptionalSyllabusString(data, 'subject', 150) &&
+        isValidOptionalSyllabusSemesters(data) &&
+        isValidOptionalSyllabusProvenance(data) &&
+        isValidOptionalLanguage(data) &&
+        isValidOptionalDriveSourceType(data) &&
+        isValidOptionalDriveSourceUrl(data) &&
+        isValidOptionalDriveFileId(data) &&
+        isValidOptionalPdfVerificationStatus(data) &&
+        isValidOptionalIsPublished(data) &&
+        isValidSyllabusProgrammeFields(data) &&
+        data.status in ['DRAFT', 'PUBLISHED'] &&
+        data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /syllabus/{syllabusId} {
+      allow get: if isAdmin() || (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.status == 'PUBLISHED');
+      allow list: if isAdmin() || (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.status == 'PUBLISHED');
+      allow create: if isAdmin() &&
+        isValidSyllabusId(syllabusId) &&
+        isValidSyllabusSchema(syllabusId) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.createdAt is timestamp &&
+        request.resource.data.createdAt <= request.time &&
+        request.resource.data.updatedAt is timestamp &&
+        request.resource.data.updatedAt <= request.time;
+      allow update: if isAdmin() &&
+        isValidSyllabusId(syllabusId) &&
+        isValidSyllabusSchema(syllabusId) &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt is timestamp &&
+        request.resource.data.updatedAt <= request.time;
+      allow delete: if isAdmin() && isValidSyllabusId(syllabusId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. PREVIOUS YEAR QUESTION PAPERS: /previous_year_papers/{paperId}
+    // Read:
+    //   - Verified active Administrators can get & list ALL papers (DRAFT + VERIFIED + PUBLISHED).
+    //   - Authenticated, active Students and Teachers can get & list ONLY PUBLISHED papers.
+    //   - Unauthenticated / Guest visitors and deactivated accounts are denied.
+    // Write:
+    //   - Create, update, and delete restricted strictly to verified active Administrators.
+    //   - Enforces DRAFT -> VERIFIED -> PUBLISHED workflow:
+    //     * DRAFT: admin-only (isPublished != true).
+    //     * VERIFIED: admin-only (isPublished != true, verificationStatus == 'PDF_VERIFIED').
+    //     * PUBLISHED: visible to active students/teachers (verificationStatus == 'PDF_VERIFIED',
+    //       updates to PUBLISHED only permitted from VERIFIED or PUBLISHED state).
+    //   - Enforces valid universityId, semester (1..8), examYear (1990..2100), HTTPS URLs,
+    //     Drive/PDF verification metadata, immutable createdBy/createdAt, and server timestamps.
+    // -------------------------------------------------------------------------
+    function isValidPyqPaperId(paperId) {
+      return paperId is string &&
+        paperId.size() >= 3 &&
+        paperId.size() <= 128 &&
+        paperId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidPyqHttpsUrl(url) {
+      return url is string &&
+        url.size() > 8 &&
+        url.size() <= 2000 &&
+        url.matches('^https://[^\\s]+$');
+    }
+
+    function isValidPyqWorkflowState(data) {
+      return (data.status == 'DRAFT' &&
+          (!('isPublished' in data) || data.isPublished == false)) ||
+        (data.status == 'VERIFIED' &&
+          (!('isPublished' in data) || data.isPublished == false) &&
+          'verificationStatus' in data &&
+          data.verificationStatus == 'PDF_VERIFIED') ||
+        (data.status == 'PUBLISHED' &&
+          (!('isPublished' in data) || data.isPublished == true) &&
+          'verificationStatus' in data &&
+          data.verificationStatus == 'PDF_VERIFIED');
+    }
+
+    function isValidPyqPaperSchema(paperId) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'id', 'universityId', 'universityName', 'semester',
+          'subjectId', 'subjectName', 'examYear', 'title',
+          'sourceUrl', 'pdfUrl', 'status',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'universityId', 'universityName', 'semester',
+          'subjectId', 'subjectName', 'examYear', 'title',
+          'sourceType', 'sourceUrl', 'pdfUrl', 'driveFileId',
+          'verificationStatus', 'status', 'isPublished',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == paperId &&
+        data.universityId in ['university_of_jammu', 'university_of_kashmir', 'iust'] &&
+        data.universityName is string && data.universityName.size() > 0 && data.universityName.size() <= 200 &&
+        data.semester is int && data.semester >= 1 && data.semester <= 8 &&
+        data.subjectId is string && data.subjectId.size() > 0 && data.subjectId.size() <= 128 &&
+        data.subjectName is string && data.subjectName.size() > 0 && data.subjectName.size() <= 200 &&
+        data.examYear is int && data.examYear >= 1990 && data.examYear <= 2100 &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 300 &&
+        isValidPyqHttpsUrl(data.sourceUrl) &&
+        isValidPyqHttpsUrl(data.pdfUrl) &&
+        isValidOptionalDriveSourceType(data) &&
+        isValidOptionalDriveFileId(data) &&
+        isValidOptionalPdfVerificationStatus(data) &&
+        isValidOptionalIsPublished(data) &&
+        data.status in ['DRAFT', 'VERIFIED', 'PUBLISHED'] &&
+        isValidPyqWorkflowState(data) &&
+        data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /previous_year_papers/{paperId} {
+      allow get: if isAdmin() || (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.status == 'PUBLISHED');
+      allow list: if isAdmin() || (isNotUnderMaintenance() && isAuthenticated() && isNotDeactivated() && resource.data.status == 'PUBLISHED');
+      allow create: if isAdmin() &&
+        isValidPyqPaperId(paperId) &&
+        isValidPyqPaperSchema(paperId) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.createdAt is timestamp &&
+        request.resource.data.createdAt <= request.time &&
+        request.resource.data.updatedAt is timestamp &&
+        request.resource.data.updatedAt <= request.time;
+      allow update: if isAdmin() &&
+        isValidPyqPaperId(paperId) &&
+        isValidPyqPaperSchema(paperId) &&
+        (request.resource.data.status != 'PUBLISHED' || resource.data.status in ['VERIFIED', 'PUBLISHED']) &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt is timestamp &&
+        request.resource.data.updatedAt <= request.time;
+      allow delete: if isAdmin() && isValidPyqPaperId(paperId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. IN-APP ANDROID UPDATE CONFIGURATION: /app_config/android_update
+    // Read:
+    //   - Public document get on /app_config/android_update so students, teachers,
+    //     admins, and guest/unauthenticated users can check for updates on launch.
+    //   - Collection list restricted exclusively to verified active administrators.
+    // Write:
+    //   - Create & update restricted exclusively to verified active administrators.
+    //   - Enforces strict schema, GitHub Releases or safe external HTTPS URL format,
+    //     64-character hex SHA-256 checksum, valid version bounds, and audit fields.
+    //   - Delete is denied (admins disable updates via isUpdateEnabled = false).
+    // -------------------------------------------------------------------------
+    function isValidGitHubReleaseApkUrl(url) {
+      return url is string &&
+        url.size() > 35 &&
+        url.size() <= 2000 &&
+        url.matches('^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[^\\s]+\\.apk$');
+    }
+
+    function isValidExternalApkUrl(url) {
+      return url is string &&
+        url.size() >= 12 &&
+        url.size() <= 2000 &&
+        !url.matches('.*\\s.*') &&
+        !url.matches('.*\\.\\..*') &&
+        !url.matches('^https://[^/]*@.*$') &&
+        url.matches('^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::443)?/[^\\s?#][^\\s]*$') &&
+        !url.matches('(?i)^https://(?:localhost|[^/]*\\.localhost|0\\.[0-9.]+|127\\.[0-9.]+|10\\.[0-9.]+|192\\.168\\.[0-9.]+|169\\.254\\.[0-9.]+|172\\.(?:1[6-9]|2[0-9]|3[0-1])\\.[0-9.]+)(?::443)?/.*$') &&
+        url.matches('^https://[^/]*\\.[^/]+/.*$');
+    }
+
+    function isValidSha256Hex(hash) {
+      return hash is string &&
+        hash.size() == 64 &&
+        hash.matches('^[a-fA-F0-9]{64}$');
+    }
+
+    function isValidAndroidUpdateConfig() {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'latestVersionCode',
+          'latestVersionName',
+          'minimumSupportedVersionCode',
+          'apkDownloadUrl',
+          'apkSha256',
+          'forceUpdate',
+          'updateTitle',
+          'releaseNotes',
+          'isUpdateEnabled'
+        ]) &&
+        data.keys().hasOnly([
+          'latestVersionCode',
+          'latestVersionName',
+          'minimumSupportedVersionCode',
+          'apkDownloadUrl',
+          'apkSha256',
+          'forceUpdate',
+          'updateTitle',
+          'releaseNotes',
+          'isUpdateEnabled',
+          'expectedApkSizeBytes',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.latestVersionCode is int &&
+        data.latestVersionCode >= 1 &&
+        data.latestVersionCode <= 999999999 &&
+        data.minimumSupportedVersionCode is int &&
+        data.minimumSupportedVersionCode >= 1 &&
+        data.minimumSupportedVersionCode <= data.latestVersionCode &&
+        data.latestVersionName is string &&
+        data.latestVersionName.size() > 0 &&
+        data.latestVersionName.size() <= 50 &&
+        (isValidGitHubReleaseApkUrl(data.apkDownloadUrl) || isValidExternalApkUrl(data.apkDownloadUrl)) &&
+        isValidSha256Hex(data.apkSha256) &&
+        data.forceUpdate is bool &&
+        data.isUpdateEnabled is bool &&
+        data.updateTitle is string &&
+        data.updateTitle.size() > 0 &&
+        data.updateTitle.size() <= 120 &&
+        data.releaseNotes is string &&
+        data.releaseNotes.size() <= 4000 &&
+        (!('expectedApkSizeBytes' in data) ||
+          data.expectedApkSizeBytes == null ||
+          (data.expectedApkSizeBytes is int && data.expectedApkSizeBytes >= 0 && data.expectedApkSizeBytes <= 314572800)) &&
+        (!('updatedBy' in data) ||
+          (data.updatedBy is string && data.updatedBy == request.auth.uid)) &&
+        (!('updatedAt' in data) ||
+          (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    match /app_config/android_update {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidAndroidUpdateConfig();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10B. SOCIAL MEDIA LINKS ("CONNECT WITH US"): /app_config/social_media
+    // Read:
+    //   - Public document get on /app_config/social_media so students, teachers,
+    //     admins, and unauthenticated visitors can fetch links dynamically without APK updates.
+    //   - Collection list restricted exclusively to verified active administrators.
+    // Write:
+    //   - Create & update restricted exclusively to verified active administrators.
+    //   - Enforces strict schema, HTTPS-only URLs, official platform domains
+    //     (instagram.com, whatsapp.com/channel/),
+    //     non-empty URL whenever enabled == true, updatedBy == request.auth.uid,
+    //     and server timestamp integrity (updatedAt <= request.time).
+    //   - Delete is denied (admins remove links by clearing URL and setting enabled = false).
+    // -------------------------------------------------------------------------
+    function isValidInstagramUrl(url) {
+      return url is string &&
+        url.size() > 18 &&
+        url.size() <= 500 &&
+        url.matches('^https://(www\\.|m\\.)?instagram\\.com/[^\\s?#]+(\\?[^\\s]*)?$');
+    }
+
+    function isValidWhatsappChannelUrl(url) {
+      return url is string &&
+        url.size() > 25 &&
+        url.size() <= 500 &&
+        url.matches('^https://(www\\.)?whatsapp\\.com/channel/[^\\s?#]+(\\?[^\\s]*)?$');
+    }
+
+    function isValidSocialMediaConfig() {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'instagramUrl',
+          'instagramEnabled',
+          'whatsappUrl',
+          'whatsappEnabled',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'instagramUrl',
+          'instagramEnabled',
+          'whatsappUrl',
+          'whatsappEnabled',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.instagramUrl is string &&
+        data.instagramEnabled is bool &&
+        (data.instagramUrl == '' || isValidInstagramUrl(data.instagramUrl)) &&
+        (!data.instagramEnabled || data.instagramUrl != '') &&
+        data.whatsappUrl is string &&
+        data.whatsappEnabled is bool &&
+        (data.whatsappUrl == '' || isValidWhatsappChannelUrl(data.whatsappUrl)) &&
+        (!data.whatsappEnabled || data.whatsappUrl != '') &&
+        data.updatedBy is string &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp &&
+        data.updatedAt <= request.time;
+    }
+
+    match /app_config/social_media {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidSocialMediaConfig();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10C. MAINTENANCE MODE CONFIGURATION: /app_config/maintenance
+    // Read:
+    //   - Public document get on /app_config/maintenance so admins, students,
+    //     teachers, and guests can sync maintenance status in real time without APK updates.
+    //   - Defaults safely to OFF when the document does not exist.
+    //   - Collection list restricted exclusively to verified active administrators.
+    // Write:
+    //   - Create & update restricted exclusively to verified active administrators.
+    //   - Enforces strict schema, bounds on title/message/expectedCompletionTime,
+    //     updatedBy == request.auth.uid, and server timestamp integrity (updatedAt <= request.time).
+    //   - Delete is denied (admins turn Maintenance Mode OFF via isEnabled = false).
+    // -------------------------------------------------------------------------
+    function isValidMaintenanceConfig() {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'isEnabled',
+          'title',
+          'message',
+          'expectedCompletionTime',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'isEnabled',
+          'title',
+          'message',
+          'expectedCompletionTime',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.isEnabled is bool &&
+        data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 120 &&
+        data.message is string &&
+        data.message.size() > 0 &&
+        data.message.size() <= 1000 &&
+        data.expectedCompletionTime is string &&
+        data.expectedCompletionTime.size() <= 120 &&
+        data.updatedBy is string &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp &&
+        data.updatedAt <= request.time;
+    }
+
+    match /app_config/maintenance {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidMaintenanceConfig();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. PUSH NOTIFICATION SYSTEM
+    // Collections:
+    //   - /notification_campaigns/{campaignId}
+    //   - /users/{userId}/notifications/{notificationId}
+    //   - /users/{userId}/fcm_tokens/{tokenId}
+    //   - /users/{userId}/notification_settings/preferences
+    // Security Guarantees:
+    //   - Only verified active Administrators can read/create/retry notification campaigns.
+    //   - Private user notifications, FCM tokens, and preferences are NEVER exposed to
+    //     guests, unauthenticated visitors, or other users.
+    //   - Users cannot forge notifications, edit notification content/recipients, or
+    //     elevate permissions. Owners may ONLY mark their own notifications as read.
+    //   - Trusted backend Worker writes per-user inbox notifications & campaign delivery
+    //     telemetry using Firebase Admin/Service Account credentials.
+    // -------------------------------------------------------------------------
+    function isValidCampaignId(campaignId) {
+      return campaignId is string &&
+        campaignId.size() >= 3 &&
+        campaignId.size() <= 128 &&
+        campaignId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidNotificationCampaignCreate(campaignId) {
+      let data = request.resource.data;
+      return isValidCampaignId(campaignId) &&
+        data.keys().hasAll([
+          'id', 'eventKey', 'title', 'body', 'category',
+          'targetMode', 'audienceType', 'targetSemesters',
+          'isAutomatic', 'createdByUid', 'createdByName',
+          'status', 'targetUserCount', 'inboxWrittenCount',
+          'fcmAcceptedCount', 'fcmFailedCount', 'invalidTokensCleanedCount',
+          'attemptCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'eventKey', 'title', 'body', 'category',
+          'targetMode', 'audienceType', 'targetSemesters',
+          'contentId', 'contentTitle', 'universityId',
+          'actionUrl',
+          'isAutomatic', 'createdByUid', 'createdByName',
+          'status', 'targetUserCount', 'inboxWrittenCount',
+          'fcmAcceptedCount', 'fcmFailedCount', 'invalidTokensCleanedCount',
+          'attemptCount', 'lastError', 'createdAt', 'updatedAt', 'processedAt'
+        ]) &&
+        data.id == campaignId &&
+        data.eventKey is string && data.eventKey.size() > 0 && data.eventKey.size() <= 128 &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 140 &&
+        data.body is string && data.body.size() > 0 && data.body.size() <= 1000 &&
+        data.category in ['NEW_BOOK', 'NEW_SYLLABUS', 'NEW_RESEARCH_PAPER', 'NEW_PYQ_PAPER', 'ANNOUNCEMENT'] &&
+        data.targetMode in ['ALL_USERS', 'SEMESTER_WISE'] &&
+        data.audienceType in [
+          'ALL_STUDENTS_AND_TEACHERS',
+          'STUDENTS_ONLY',
+          'TEACHERS_ONLY',
+          'SELECTED_SEMESTER_STUDENTS',
+          'SELECTED_SEMESTER_STUDENTS_AND_TEACHERS'
+        ] &&
+        data.targetSemesters is list &&
+        data.targetSemesters.size() <= 8 &&
+        data.targetSemesters.hasOnly([1, 2, 3, 4, 5, 6, 7, 8]) &&
+        (!(data.audienceType in ['SELECTED_SEMESTER_STUDENTS', 'SELECTED_SEMESTER_STUDENTS_AND_TEACHERS']) || data.targetSemesters.size() > 0) &&
+        data.isAutomatic is bool &&
+        data.createdByUid == request.auth.uid &&
+        data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 120 &&
+        data.status in ['QUEUED', 'BACKEND_NOT_CONFIGURED'] &&
+        data.targetUserCount == 0 &&
+        data.inboxWrittenCount == 0 &&
+        data.fcmAcceptedCount == 0 &&
+        data.fcmFailedCount == 0 &&
+        data.invalidTokensCleanedCount == 0 &&
+        data.attemptCount == 0 &&
+        (!('contentId' in data) || data.contentId == null || (data.contentId is string && data.contentId.size() <= 128)) &&
+        (!('contentTitle' in data) || data.contentTitle == null || (data.contentTitle is string && data.contentTitle.size() <= 200)) &&
+        (!('universityId' in data) || data.universityId == null || (data.universityId is string && data.universityId.size() <= 128)) &&
+        (!('actionUrl' in data) || data.actionUrl == null || (data.actionUrl is string && data.actionUrl.size() > 8 && data.actionUrl.size() <= 2000 && data.actionUrl.matches('^https://[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$'))) &&
+        (!('lastError' in data) || data.lastError == null || (data.lastError is string && data.lastError.size() <= 500)) &&
+        (!('processedAt' in data) || data.processedAt == null) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    /**
+     * Admin Campaign Retry Updates:
+     * - Permits verified active Admins to re-queue ONLY FAILED, PARTIAL_FAILURE, or
+     *   BACKEND_NOT_CONFIGURED campaigns back to QUEUED, updating ONLY ['status', 'updatedAt'].
+     * - Content, audience/recipient targeting, creator metadata, and delivery telemetry stay immutable.
+     * - Client-side PROCESSING -> QUEUED updates remain DENIED (both active and stale):
+     *   PushNotificationRepository skips Firestore resets for PROCESSING and dispatches directly
+     *   to the Cloudflare Push Worker, which enforces PROCESSING_STALE_MS (90s) and acquires an
+     *   optimistic lock via currentDocument.updateTime using Service Account credentials.
+     */
+    function isValidNotificationCampaignRetryUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.status in ['FAILED', 'PARTIAL_FAILURE', 'BACKEND_NOT_CONFIGURED'] &&
+        changed.hasOnly(['status', 'updatedAt']) &&
+        request.resource.data.status == 'QUEUED' &&
+        request.resource.data.updatedAt is timestamp &&
+        request.resource.data.updatedAt <= request.time;
+    }
+
+    match /notification_campaigns/{campaignId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && isValidNotificationCampaignCreate(campaignId);
+      allow update: if isAdmin() && isValidNotificationCampaignRetryUpdate();
+      allow delete: if false;
+    }
+
+    function isValidUserNotificationReadUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return changed.hasOnly(['isRead', 'readAt']) &&
+        request.resource.data.isRead == true &&
+        request.resource.data.readAt is timestamp &&
+        request.resource.data.readAt <= request.time;
+    }
+
+    function isValidUserNotificationHideUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let readFieldsValid = !changed.hasAny(['isRead', 'readAt']) || (
+        'isRead' in request.resource.data &&
+        'readAt' in request.resource.data &&
+        request.resource.data.isRead == true &&
+        request.resource.data.readAt is timestamp &&
+        request.resource.data.readAt <= request.time
+      );
+      return changed.hasOnly(['isHidden', 'hiddenAt', 'isRead', 'readAt']) &&
+        changed.hasAny(['isHidden', 'hiddenAt']) &&
+        'isHidden' in request.resource.data &&
+        'hiddenAt' in request.resource.data &&
+        request.resource.data.isHidden == true &&
+        request.resource.data.hiddenAt is timestamp &&
+        request.resource.data.hiddenAt <= request.time &&
+        readFieldsValid;
+    }
+
+    match /users/{userId}/notifications/{notificationId} {
+      allow read: if isOwner(userId) && isNotDeactivated();
+      allow create: if false;
+      allow update: if isOwner(userId) && isNotDeactivated() && (
+        isValidUserNotificationReadUpdate() ||
+        isValidUserNotificationHideUpdate()
+      );
+      allow delete: if false;
+    }
+
+    function isValidFcmTokenDoc(tokenId) {
+      let data = request.resource.data;
+      return tokenId is string &&
+        tokenId.size() >= 8 &&
+        tokenId.size() <= 64 &&
+        tokenId.matches('^[a-zA-Z0-9_-]{8,64}$') &&
+        data.keys().hasAll(['tokenId', 'token', 'platform', 'isActive', 'updatedAt']) &&
+        data.keys().hasOnly(['tokenId', 'token', 'platform', 'deviceModel', 'appVersionName', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.tokenId == tokenId &&
+        data.token is string && data.token.size() >= 20 && data.token.size() <= 4096 &&
+        data.platform == 'ANDROID' &&
+        data.isActive is bool &&
+        (!('deviceModel' in data) || (data.deviceModel is string && data.deviceModel.size() <= 120)) &&
+        (!('appVersionName' in data) || (data.appVersionName is string && data.appVersionName.size() <= 40)) &&
+        (!('createdAt' in data) || (data.createdAt is timestamp && data.createdAt <= request.time)) &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/fcm_tokens/{tokenId} {
+      allow read: if isOwner(userId) && isNotDeactivated();
+      allow create, update: if isOwner(userId) && isNotDeactivated() && isValidFcmTokenDoc(tokenId);
+      allow delete: if isOwner(userId);
+    }
+
+    function isValidNotificationSettingsDoc() {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'masterEnabled',
+          'booksEnabled',
+          'syllabusEnabled',
+          'researchPapersEnabled',
+          'previousYearPapersEnabled',
+          'announcementsEnabled',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'masterEnabled',
+          'booksEnabled',
+          'syllabusEnabled',
+          'researchPapersEnabled',
+          'previousYearPapersEnabled',
+          'announcementsEnabled',
+          'subscribedSemesters',
+          'updatedAt'
+        ]) &&
+        data.masterEnabled is bool &&
+        data.booksEnabled is bool &&
+        data.syllabusEnabled is bool &&
+        data.researchPapersEnabled is bool &&
+        data.previousYearPapersEnabled is bool &&
+        data.announcementsEnabled is bool &&
+        (!('subscribedSemesters' in data) || (
+          data.subscribedSemesters is list &&
+          data.subscribedSemesters.size() <= 8 &&
+          data.subscribedSemesters.hasOnly([1, 2, 3, 4, 5, 6, 7, 8])
+        )) &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/notification_settings/{settingDoc} {
+      allow read: if isOwner(userId) && isNotDeactivated() && settingDoc == 'preferences';
+      allow create, update: if isOwner(userId) && isNotDeactivated() && settingDoc == 'preferences' && isValidNotificationSettingsDoc();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. CLINICAL SKILLS VIDEO LIBRARY (/clinical_skills/{skillId})
+    // Security Guarantees:
+    //   - Verified active Administrators have full read/create/update/delete access
+    //     for both DRAFT and PUBLISHED clinical skills videos.
+    //   - Active authenticated Students and Teachers may read/query ONLY
+    //     status == 'PUBLISHED' clinical skills videos.
+    //   - Unauthenticated guests, deactivated users, students, and teachers cannot
+    //     create, edit, publish, unpublish, or delete clinical skills videos.
+    //   - Enforces the six official clinical specialty IDs, semesters 1–8,
+    //     HTTPS Google Drive links, valid driveFileId, and immutable createdBy/createdAt.
+    // -------------------------------------------------------------------------
+    function isValidClinicalSkillSpecialty(specialty) {
+      return specialty in [
+        'nursing_foundation',
+        'medical_surgical_nursing',
+        'community_health_nursing',
+        'child_health_nursing',
+        'mental_health_nursing',
+        'obstetrics_gynaecology_nursing'
+      ];
+    }
+
+    function isValidClinicalDriveVideoUrl(url) {
+      return url is string &&
+        url.size() >= 25 &&
+        url.size() <= 2000 &&
+        url.matches('^https://(drive\\.google\\.com|drive\\.usercontent\\.google\\.com|docs\\.google\\.com)/[^\\s]+$');
+    }
+
+    function isValidClinicalSkillVerificationStatus(status) {
+      return status in [
+        'UNVERIFIED',
+        'INVALID_LINK',
+        'LINK_FORMAT_VALID',
+        'CHECKING',
+        'ACCESSIBLE',
+        'PRIVATE_OR_RESTRICTED',
+        'NOT_FOUND',
+        'QUOTA_OR_RATE_LIMITED',
+        'UNAVAILABLE',
+        'TEMPORARY_ERROR'
+      ];
+    }
+
+    function isValidClinicalSkillSchema(skillId) {
+      let data = request.resource.data;
+      return skillId is string &&
+        skillId.matches('^[a-zA-Z0-9_-]{3,128}$') &&
+        data.keys().hasAll([
+          'id',
+          'title',
+          'specialty',
+          'procedureCategory',
+          'procedureName',
+          'description',
+          'learningObjectives',
+          'precautions',
+          'semesters',
+          'sourceType',
+          'sourceUrl',
+          'driveFileId',
+          'verificationStatus',
+          'status',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'title',
+          'specialty',
+          'procedureCategory',
+          'procedureName',
+          'description',
+          'learningObjectives',
+          'precautions',
+          'semesters',
+          'sourceType',
+          'sourceUrl',
+          'driveFileId',
+          'verificationStatus',
+          'status',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == skillId &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 200 &&
+        isValidClinicalSkillSpecialty(data.specialty) &&
+        data.procedureCategory is string && data.procedureCategory.size() >= 1 && data.procedureCategory.size() <= 120 &&
+        data.procedureName is string && data.procedureName.size() >= 2 && data.procedureName.size() <= 200 &&
+        data.description is string && data.description.size() >= 10 && data.description.size() <= 2000 &&
+        data.learningObjectives is list && data.learningObjectives.size() <= 20 &&
+        data.precautions is string && data.precautions.size() <= 1500 &&
+        data.semesters is list &&
+        data.semesters.size() >= 1 &&
+        data.semesters.size() <= 8 &&
+        data.semesters.hasOnly([1, 2, 3, 4, 5, 6, 7, 8]) &&
+        data.sourceType == 'GOOGLE_DRIVE' &&
+        isValidClinicalDriveVideoUrl(data.sourceUrl) &&
+        data.driveFileId is string && data.driveFileId.matches('^[A-Za-z0-9_-]{10,128}$') &&
+        isValidClinicalSkillVerificationStatus(data.verificationStatus) &&
+        data.status in ['DRAFT', 'PUBLISHED'] &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidClinicalSkillCreate(skillId) {
+      let data = request.resource.data;
+      return isValidClinicalSkillSchema(skillId) &&
+        data.createdBy is string &&
+        data.createdBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time;
+    }
+
+    function isValidClinicalSkillUpdate(skillId) {
+      let data = request.resource.data;
+      return isValidClinicalSkillSchema(skillId) &&
+        data.id == resource.data.id &&
+        data.createdBy == resource.data.createdBy &&
+        data.createdAt == resource.data.createdAt;
+    }
+
+    match /clinical_skills/{skillId} {
+      allow read: if isAdmin() || (
+        isNotUnderMaintenance() &&
+        isAuthenticated() &&
+        isNotDeactivated() &&
+        resource.data.status == 'PUBLISHED'
+      );
+      allow create: if isAdmin() && isValidClinicalSkillCreate(skillId);
+      allow update: if isAdmin() && isValidClinicalSkillUpdate(skillId);
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 12B. COMPETITIVE BOOKS (/competitive_books) & EXAM CATEGORIES
+    //      (/competitive_exam_categories)
+    // Read:
+    //   - Verified active Administrators can get & list ALL books (DRAFT + PUBLISHED).
+    //   - Authenticated, non-deactivated Students and Educators can get & list
+    //     ONLY PUBLISHED books when Maintenance Mode is OFF (query filters by
+    //     status == 'PUBLISHED'; write rules enforce isPublished == (status == 'PUBLISHED')).
+    //   - Unauthenticated visitors and deactivated accounts are denied.
+    // Write:
+    //   - Strictly restricted to verified active Administrators with full schema validation.
+    // -------------------------------------------------------------------------
+    function isValidCompetitiveBookId(bookId) {
+      return bookId is string &&
+        bookId.size() >= 3 &&
+        bookId.size() <= 128 &&
+        bookId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidCompetitiveHttpsUrl(url) {
+      return url is string &&
+        url.size() >= 12 &&
+        url.size() <= 2000 &&
+        url.matches('(?i)^https://[^\\s]+$');
+    }
+
+    function isValidCompetitiveBookVerificationStatus(status) {
+      return status in [
+        'UNVERIFIED',
+        'LINK_FORMAT_VALID',
+        'ACCESSIBILITY_PENDING',
+        'PDF_VERIFIED',
+        'ACCESS_DENIED',
+        'LINK_NOT_FOUND',
+        'QUOTA_EXCEEDED',
+        'TEMPORARY_ERROR',
+        'UNSUPPORTED_RESPONSE',
+        'DOWNLOAD_RESTRICTED',
+        'INVALID_LINK'
+      ];
+    }
+
+    function isValidCompetitiveBookSchema(bookId) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'id', 'title', 'author', 'edition', 'publisher', 'description',
+          'coverImageUrl', 'driveUrl', 'driveFileId', 'examCategoryIds',
+          'verificationStatus', 'status', 'isPublished',
+          'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'author', 'edition', 'publisher', 'description',
+          'coverImageUrl', 'driveUrl', 'driveFileId', 'examCategoryIds',
+          'verificationStatus', 'status', 'isPublished',
+          'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == bookId &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 250 &&
+        data.author is string && data.author.size() >= 2 && data.author.size() <= 200 &&
+        data.edition is string && data.edition.size() >= 1 && data.edition.size() <= 100 &&
+        data.publisher is string && data.publisher.size() <= 200 &&
+        data.description is string && data.description.size() <= 3000 &&
+        data.coverImageUrl is string && data.coverImageUrl.size() <= 2000 &&
+        (data.coverImageUrl == '' || data.coverImageUrl.matches('(?i)^https://[^\\s]+$')) &&
+        isValidCompetitiveHttpsUrl(data.driveUrl) &&
+        data.driveFileId is string &&
+        (data.driveFileId == '' || data.driveFileId.matches('^[A-Za-z0-9_-]{10,128}$')) &&
+        data.examCategoryIds is list &&
+        data.examCategoryIds.size() >= 1 &&
+        data.examCategoryIds.size() <= 12 &&
+        isValidCompetitiveBookVerificationStatus(data.verificationStatus) &&
+        data.status in ['DRAFT', 'PUBLISHED'] &&
+        data.isPublished is bool &&
+        data.isPublished == (data.status == 'PUBLISHED') &&
+        data.updatedBy is string && data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCompetitiveBookCreate(bookId) {
+      let data = request.resource.data;
+      return isValidCompetitiveBookId(bookId) &&
+        isValidCompetitiveBookSchema(bookId) &&
+        data.createdBy is string &&
+        data.createdBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time;
+    }
+
+    function isValidCompetitiveBookUpdate(bookId) {
+      let data = request.resource.data;
+      return isValidCompetitiveBookId(bookId) &&
+        isValidCompetitiveBookSchema(bookId) &&
+        data.id == resource.data.id &&
+        data.createdBy == resource.data.createdBy &&
+        data.createdAt == resource.data.createdAt;
+    }
+
+    match /competitive_books/{bookId} {
+      allow read: if isAdmin() || (
+        isNotUnderMaintenance() &&
+        isAuthenticated() &&
+        isNotDeactivated() &&
+        resource.data.status == 'PUBLISHED'
+      );
+      allow create: if isAdmin() && isValidCompetitiveBookCreate(bookId);
+      allow update: if isAdmin() && isValidCompetitiveBookUpdate(bookId);
+      allow delete: if isAdmin() && isValidCompetitiveBookId(bookId);
+    }
+
+    function isValidCompetitiveExamCategoryId(categoryId) {
+      return categoryId is string &&
+        categoryId.size() >= 2 &&
+        categoryId.size() <= 128 &&
+        categoryId.matches('^[a-zA-Z0-9_-]{2,128}$');
+    }
+
+    function isValidCompetitiveExamCategorySchema(categoryId) {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'id', 'name', 'shortLabel', 'description', 'sortOrder',
+          'isDefault', 'isActive', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'shortLabel', 'description', 'sortOrder',
+          'isDefault', 'isActive', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == categoryId &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.shortLabel is string && data.shortLabel.size() >= 1 && data.shortLabel.size() <= 40 &&
+        data.description is string && data.description.size() <= 400 &&
+        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 9999 &&
+        data.isDefault is bool &&
+        data.isActive is bool &&
+        data.updatedBy is string && data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCompetitiveExamCategoryCreate(categoryId) {
+      let data = request.resource.data;
+      return isValidCompetitiveExamCategoryId(categoryId) &&
+        isValidCompetitiveExamCategorySchema(categoryId) &&
+        data.createdBy is string &&
+        data.createdBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time;
+    }
+
+    function isValidCompetitiveExamCategoryUpdate(categoryId) {
+      let data = request.resource.data;
+      return isValidCompetitiveExamCategoryId(categoryId) &&
+        isValidCompetitiveExamCategorySchema(categoryId) &&
+        data.id == resource.data.id &&
+        data.createdBy == resource.data.createdBy &&
+        data.createdAt == resource.data.createdAt;
+    }
+
+    match /competitive_exam_categories/{categoryId} {
+      allow read: if isAdmin() || (
+        isNotUnderMaintenance() &&
+        isAuthenticated() &&
+        isNotDeactivated()
+      );
+      allow create: if isAdmin() && isValidCompetitiveExamCategoryCreate(categoryId);
+      allow update: if isAdmin() && isValidCompetitiveExamCategoryUpdate(categoryId);
+      allow delete: if isAdmin() &&
+        isValidCompetitiveExamCategoryId(categoryId) &&
+        resource.data.isDefault != true;
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. DEFAULT DENY
+    // Explicitly rejects reads and writes on all other unmapped paths
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

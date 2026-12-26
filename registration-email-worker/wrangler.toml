@@ -1,0 +1,21 @@
+name = "nursing-library-registration-email"
+main = "src/index.js"
+compatibility_date = "2024-11-18"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Public, non-secret configuration for Firebase Spark project nursing-library-79f9f
+FIREBASE_PROJECT_ID = "nursing-library-79f9f"
+# Supported free-tier HTTPS email providers: "brevo" (recommended for Gmail) or "resend"
+EMAIL_PROVIDER = "brevo"
+EMAIL_FROM_NAME = "Nursing Library"
+# Maximum account age (hours) accepted for brand-new (non-retry) notifications to prevent replay by old accounts
+MAX_REGISTRATION_AGE_HOURS = "24"
+
+# =============================================================================
+# REQUIRED ENCRYPTED SECRETS (set via `wrangler secret put <NAME>`, NEVER commit):
+#   1. ADMIN_EMAIL_RECIPIENT          - Administrator email recipient for registration alerts
+#   2. FIREBASE_SERVICE_ACCOUNT_JSON  - Firebase Service Account JSON (read /users/{uid} & write /admin_notifications/reg_{uid})
+#   3. EMAIL_API_KEY                  - Brevo API key (xkeysib-...) or Resend API key (re_...)
+#   4. EMAIL_FROM_ADDRESS             - Verified sender address configured in Brevo/Resend
+# =============================================================================

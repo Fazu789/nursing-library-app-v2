@@ -1,0 +1,13 @@
+{
+  "name": "nursing-library-firebase",
+  "version": "1.0.0",
+  "description": "Nursing Library Firebase Client and Services Configuration",
+  "main": "firebaseConfig.js",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "firebase": "^10.12.0"
+  }
+}

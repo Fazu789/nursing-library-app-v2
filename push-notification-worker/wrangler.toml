@@ -1,0 +1,17 @@
+name = "nursing-library-push-notifications"
+main = "src/index.js"
+compatibility_date = "2024-11-18"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Public, non-secret configuration for Firebase Spark project nursing-library-79f9f
+FIREBASE_PROJECT_ID = "nursing-library-79f9f"
+
+# =============================================================================
+# REQUIRED ENCRYPTED SECRET (set via `wrangler secret put`, NEVER commit):
+#   FIREBASE_SERVICE_ACCOUNT_JSON
+#     Firebase Service Account JSON with permissions for:
+#       - Cloud Firestore (read /users, /notification_campaigns, /fcm_tokens,
+#         /notification_settings; write /users/{uid}/notifications and campaign status)
+#       - Firebase Cloud Messaging API (send HTTP v1 messages)
+# =============================================================================

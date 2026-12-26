@@ -1,0 +1,13 @@
+{
+  "name": "nursing-library-push-v4",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent V4 Cloudflare Worker for Nursing Library Firebase Cloud Messaging (HTTP v1) and Firestore campaign dispatch.",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

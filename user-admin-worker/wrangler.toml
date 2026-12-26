@@ -1,0 +1,16 @@
+name = "nursing-library-user-admin"
+main = "src/index.js"
+compatibility_date = "2024-11-18"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Public, non-secret configuration for Firebase Spark project nursing-library-79f9f
+FIREBASE_PROJECT_ID = "nursing-library-79f9f"
+# Optional comma-separated allowed origins for browser requests (empty = mobile/non-browser clients only)
+ALLOWED_ORIGINS = ""
+
+# =============================================================================
+# REQUIRED ENCRYPTED SECRETS (set via `wrangler secret put <NAME>`, NEVER commit):
+#   1. FIREBASE_SERVICE_ACCOUNT_JSON  - Firebase Service Account JSON with Firebase Auth Admin
+#                                       and Cloud Firestore User roles for nursing-library-79f9f.
+# =============================================================================

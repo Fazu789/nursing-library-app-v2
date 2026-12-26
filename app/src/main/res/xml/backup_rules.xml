@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Exclude local auth/session SharedPreferences (including Firebase Auth persisted state and
+   nursing_library_prefs.xml) from Android Auto Backup on API < 31 so fresh APK installs or
+   cross-device transfers never inherit stale Remember Me flags or undecryptable auth keys.
+   Local persistence across app restarts, force-stops, device reboots, and in-place APK updates
+   is unaffected.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="." />
+</full-backup-content>

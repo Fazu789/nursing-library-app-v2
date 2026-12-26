@@ -1,0 +1,213 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Read app version metadata
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)"
+          if [[ -z "${VERSION_NAME}" || -z "${VERSION_CODE}" ]]; then
+            echo "::error::Failed to read versionName or versionCode from app/build.gradle.kts"
+            exit 1
+          fi
+          SAFE_VERSION_NAME="$(echo "${VERSION_NAME}" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//')"
+          RELEASE_TAG="v${SAFE_VERSION_NAME}-b${VERSION_CODE}"
+          ASSET_NAME="nursing-library-v${SAFE_VERSION_NAME}-b${VERSION_CODE}.apk"
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "asset_name=${ASSET_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved release metadata: tag=${RELEASE_TAG}, asset=${ASSET_NAME}"
+
+      - name: Restore and verify debug keystore
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          EXPECTED_CERT_SHA256: EC:BC:9D:B9:FB:33:B5:48:36:15:81:FD:64:A7:80:3E:D0:FF:DE:20:37:05:F7:81:B0:FA:37:58:55:71:54:5E
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEBUG_KEYSTORE_BASE64//[[:space:]]/}" ]]; then
+            echo "::error::Missing required repository secret DEBUG_KEYSTORE_BASE64."
+            exit 1
+          fi
+
+          rm -f debug.keystore
+          umask 077
+          if ! printf '%s' "${DEBUG_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > debug.keystore; then
+            rm -f debug.keystore
+            echo "::error::Failed to base64-decode DEBUG_KEYSTORE_BASE64 into debug.keystore."
+            exit 1
+          fi
+          if [[ ! -s debug.keystore ]]; then
+            rm -f debug.keystore
+            echo "::error::Decoded debug.keystore is empty."
+            exit 1
+          fi
+
+          KS_PASS="$(python3 - <<'PY'
+          import re
+          text = open("app/build.gradle.kts", "r", encoding="utf-8").read()
+          start = text.index('create("debugConfig")')
+          m = re.search(r'storePassword\s*=\s*"([^"]+)"', text[start:start + 300])
+          if not m:
+              raise SystemExit("Unable to locate debugConfig storePassword in app/build.gradle.kts")
+          print(m.group(1), end="")
+          PY
+          )"
+          export KS_PASS
+          CERT_OUTPUT="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass:env KS_PASS 2>&1)" || {
+            unset KS_PASS
+            rm -f debug.keystore
+            echo "::error::Failed to read androiddebugkey certificate from decoded debug.keystore."
+            exit 1
+          }
+          unset KS_PASS
+
+          ACTUAL_SHA256="$(printf '%s\n' "${CERT_OUTPUT}" | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*([0-9A-Fa-f:]+)[[:space:]]*$/\1/p' | head -n1 | tr '[:lower:]' '[:upper:]')"
+          EXPECTED_NORMALIZED="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr '[:lower:]' '[:upper:]')"
+
+          if [[ -z "${ACTUAL_SHA256}" ]]; then
+            rm -f debug.keystore
+            echo "::error::Could not extract SHA-256 certificate fingerprint from debug.keystore."
+            exit 1
+          fi
+          if [[ "${ACTUAL_SHA256}" != "${EXPECTED_NORMALIZED}" ]]; then
+            rm -f debug.keystore
+            echo "::error::Keystore SHA-256 fingerprint mismatch. Expected ${EXPECTED_NORMALIZED}, got ${ACTUAL_SHA256}."
+            exit 1
+          fi
+          echo "Verified debug.keystore certificate SHA-256: ${ACTUAL_SHA256}"
+
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: My-Android-App
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Prepare release APK asset and checksum
+        id: asset
+        shell: bash
+        env:
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t APKS < <(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | sort)
+          if [[ "${#APKS[@]}" -eq 0 ]]; then
+            echo "::error::No debug APK found under app/build/outputs/apk/debug"
+            exit 1
+          fi
+          if [[ "${#APKS[@]}" -gt 1 ]]; then
+            echo "::warning::Multiple APKs found; using ${APKS[0]}"
+          fi
+          mkdir -p release-assets
+          ASSET_PATH="release-assets/${ASSET_NAME}"
+          cp "${APKS[0]}" "${ASSET_PATH}"
+          SHA256="$(sha256sum "${ASSET_PATH}" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -c%s "${ASSET_PATH}")"
+          SHA_PATH="${ASSET_PATH}.sha256"
+          printf '%s  %s\n' "${SHA256}" "${ASSET_NAME}" > "${SHA_PATH}"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${ASSET_NAME}"
+          {
+            echo "asset_path=${ASSET_PATH}"
+            echo "sha_path=${SHA_PATH}"
+            echo "sha256=${SHA256}"
+            echo "size_bytes=${SIZE_BYTES}"
+            echo "download_url=${DOWNLOAD_URL}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+          ASSET_PATH: ${{ steps.asset.outputs.asset_path }}
+          SHA_PATH: ${{ steps.asset.outputs.sha_path }}
+          SHA256: ${{ steps.asset.outputs.sha256 }}
+          SIZE_BYTES: ${{ steps.asset.outputs.size_bytes }}
+          DOWNLOAD_URL: ${{ steps.asset.outputs.download_url }}
+        run: |
+          set -euo pipefail
+          RELEASE_TITLE="Nursing Library v${VERSION_NAME} (Build ${VERSION_CODE})"
+          NOTES_FILE="release-assets/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          Automated Android APK build for **Nursing Library v${VERSION_NAME}** (versionCode \`${VERSION_CODE}\`).
+
+          ### Download & Verification
+          - **Direct APK URL:** ${DOWNLOAD_URL}
+          - **Asset Filename:** \`${ASSET_NAME}\`
+          - **SHA-256:** \`${SHA256}\`
+          - **APK Size (bytes):** \`${SIZE_BYTES}\`
+          - **Commit:** \`${GITHUB_SHA}\`
+
+          > Note: If this release step ever fails, the build artifact \`My-Android-App\` remains available in the GitHub Actions workflow run.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release ${RELEASE_TAG}"
+            gh release upload "${RELEASE_TAG}" "${ASSET_PATH}" "${SHA_PATH}" --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              --latest
+          else
+            echo "Creating GitHub Release ${RELEASE_TAG}"
+            gh release create "${RELEASE_TAG}" "${ASSET_PATH}" "${SHA_PATH}" \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              --latest
+          fi
+
+          {
+            echo "### GitHub Release Published"
+            echo "- **Tag:** \`${RELEASE_TAG}\`"
+            echo "- **Asset:** \`${ASSET_NAME}\`"
+            echo "- **Direct Download URL:** ${DOWNLOAD_URL}"
+            echo "- **SHA-256:** \`${SHA256}\`"
+            echo "- **Size (bytes):** \`${SIZE_BYTES}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Cleanup temporary debug keystore
+        if: always()
+        shell: bash
+        run: |
+          rm -f debug.keystore

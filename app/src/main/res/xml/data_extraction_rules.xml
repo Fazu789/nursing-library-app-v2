@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Exclude local auth/session SharedPreferences (including Firebase Auth persisted state and
+   nursing_library_prefs.xml) from Android 12+ Cloud Backup and Device-to-Device transfer so
+   APK installs transferred via WhatsApp/Telegram or reinstalled on another device never inherit
+   stale Remember Me flags or undecryptable Firebase Auth keys.
+   Local persistence across app restarts, force-stops, device reboots, and in-place APK updates
+   is unaffected.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

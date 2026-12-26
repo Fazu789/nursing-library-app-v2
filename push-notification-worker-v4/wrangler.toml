@@ -1,0 +1,22 @@
+# Nursing Library Push Notification Worker V4
+# Independent replacement Cloudflare Worker — runs alongside the existing production worker.
+# DO NOT add custom routes or cron triggers that interfere with the existing production worker.
+
+name = "nursing-library-push-v4"
+main = "src/index.js"
+compatibility_date = "2024-11-18"
+workers_dev = true
+
+[vars]
+FIREBASE_PROJECT_ID = "nursing-library-79f9f"
+# Strictly under Cloudflare Workers Free Tier 50-subrequest per-invocation cap.
+# Reserves headroom for Firestore inbox :commit and final status PATCH (+1 bounded transient retry).
+MAX_SUBREQUESTS_PER_INVOCATION = "40"
+
+# Required Cloudflare Worker Secrets (set manually during future deployment — NEVER commit values):
+#   - FIREBASE_SERVICE_ACCOUNT_JSON
+#       JSON key for a Firebase service account in project "nursing-library-79f9f"
+#       with permissions for Cloud Firestore and Firebase Cloud Messaging API (HTTP v1).
+#
+# Example future secret setup (do not run until approved for deployment):
+#   npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_JSON

@@ -1,0 +1,15 @@
+{
+  "name": "nursing-library-push-notification-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free-tier Cloudflare Worker for Nursing Library FCM HTTP v1 push notifications and Firestore inbox fan-out (Firebase Spark Plan compatible).",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

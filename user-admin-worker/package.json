@@ -1,0 +1,12 @@
+{
+  "name": "nursing-library-user-admin-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free-tier Cloudflare Worker for secure Nursing Library user enable/disable and permanent account deletion (Firebase Spark Plan compatible).",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}
