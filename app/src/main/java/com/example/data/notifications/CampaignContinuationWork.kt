@@ -410,6 +410,16 @@ class CampaignContinuationWorker(
       return Result.failure(workDataOf(KEY_ERROR to "Campaign $campaignId not found on server."))
     }
 
+    if (remoteCampaign.status == NotificationCampaignStatus.DELETING) {
+      Log.i(TAG, "Stopping continuation: campaign $campaignId is DELETING.")
+      return Result.failure(
+        workDataOf(
+          KEY_FINAL_STATUS to NotificationCampaignStatus.DELETING.key,
+          KEY_ERROR to "Campaign $campaignId is being deleted."
+        )
+      )
+    }
+
     if (remoteCampaign.status == NotificationCampaignStatus.ACCEPTED_BY_FCM) {
       return Result.success(
         workDataOf(

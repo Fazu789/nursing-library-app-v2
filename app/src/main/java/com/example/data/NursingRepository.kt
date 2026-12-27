@@ -284,6 +284,12 @@ class NursingRepository(
   private val confirmedDeleteRaceWindowMs: Long = 15_000L
   private val confirmedDeletedIdsByCollection =
     ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
+  private val lastSyncedUserProfilePayloads =
+    ConcurrentHashMap<String, Map<String, Any>>()
+  private val userProfileSyncLock = Any()
+
+  @androidx.annotation.VisibleForTesting
+  internal var userProfileWriteBackendForTesting: ((uid: String, updates: Map<String, Any>) -> Unit)? = null
 
   private fun recordConfirmedDeletion(collection: String, docId: String) {
     val map = confirmedDeletedIdsByCollection.getOrPut(collection) { ConcurrentHashMap() }
@@ -599,20 +605,27 @@ class NursingRepository(
   }
 
   val pushNotifications: com.example.data.notifications.PushNotificationRepository by lazy {
+    val cloudModeDynamic: () -> Boolean = {
+      explicitCloudBackend ?: (
+        (FirebaseConfig.ensureInitialized() && FirebaseConfig.firestore != null) ||
+          FirebaseConfig.hasAttemptedInitialization()
+        )
+    }
     com.example.data.notifications.PushNotificationRepository(
-      useCloudBackend = this.useCloudBackend,
+      useCloudBackend = cloudModeDynamic(),
       dispatcher = pushNotificationDispatcher,
       currentUserProvider = { _currentUser.value },
       allUsersProvider = { _users.value.values.toList() },
       authUidProvider = { resolveActiveAuthUid() },
       nowMillisProvider = nowMillisProvider,
-      continuationScheduler = campaignContinuationScheduler ?: if (this.useCloudBackend) {
+      continuationScheduler = campaignContinuationScheduler ?: if (explicitCloudBackend != false) {
         com.example.data.notifications.WorkManagerCampaignContinuationScheduler()
       } else {
         com.example.data.notifications.NoOpCampaignContinuationScheduler
       },
       continuationDelayProvider = pushContinuationDelayProvider ?: { ms -> kotlinx.coroutines.delay(ms) },
-      campaignServerStateProvider = pushCampaignServerStateProvider
+      campaignServerStateProvider = pushCampaignServerStateProvider,
+      useCloudBackendProvider = cloudModeDynamic
     )
   }
 
@@ -1049,6 +1062,9 @@ class NursingRepository(
             return@addSnapshotListener
           }
           if (_currentUserId.value == uid) {
+            if (!snapshot.metadata.isFromCache && !snapshot.metadata.hasPendingWrites()) {
+              lastSyncedUserProfilePayloads[parsed.id] = buildProfileSyncPayload(parsed)
+            }
             _users.update { it + (uid to parsed) }
             syncActiveUserState()
           }
@@ -1308,6 +1324,7 @@ class NursingRepository(
     _competitiveBooksError.value = null
     _competitiveExamCategoriesError.value = null
     confirmedDeletedIdsByCollection.clear()
+    lastSyncedUserProfilePayloads.clear()
     _isLoadingResearchPapers.value = false
     _isLoadingUserFeedback.value = false
     _isLoadingSyllabus.value = false
@@ -5241,7 +5258,7 @@ class NursingRepository(
     updatedAccount?.let { syncUserProfileToFirestore(it) }
   }
 
-  fun updateReadingProgress(bookId: String, page: Int, total: Int) {
+  fun updateReadingProgress(bookId: String, page: Int, total: Int, syncToCloud: Boolean = true) {
     // Always persist last-read page locally for offline / Airplane-Mode Continue Reading
     BookDownloadManager.saveLastReadPage(bookId, page, total)
 
@@ -5267,7 +5284,9 @@ class NursingRepository(
       map + (uid to updated)
     }
     syncActiveUserState()
-    updatedAccount?.let { syncUserProfileToFirestore(it) }
+    if (syncToCloud) {
+      updatedAccount?.let { syncUserProfileToFirestore(it) }
+    }
   }
 
   fun recordQuizResult(subject: String, total: Int, correct: Int) {
@@ -5299,26 +5318,56 @@ class NursingRepository(
     updatedAccount?.let { syncUserProfileToFirestore(it) }
   }
 
+  private fun buildProfileSyncPayload(user: UserAccount): Map<String, Any> {
+    return mapOf<String, Any>(
+      "bookmarkedBookIds" to user.bookmarkedBookIds.toList(),
+      "savedPaperIds" to user.savedPaperIds.toList(),
+      "savedMaterialIds" to user.savedMaterialIds.toList(),
+      "readingHistory" to user.readingHistory.map { mapReadingHistoryItem(it) },
+      "quizHistory" to user.quizHistory.map { mapQuizHistoryItem(it) },
+      "solvedMcqCount" to user.solvedMcqCount,
+      "studyStreakDays" to user.studyStreakDays,
+      "hoursLogged" to user.hoursLogged
+    )
+  }
+
   /**
    * Phase 2: Synchronize non-sensitive profile state to Firestore.
+   * Skips writing if the serialized payload is identical to the last synced snapshot.
    * Protects sensitive fields: role, email, isActive, registeredAtMillis are NOT modified.
    */
-  private fun syncUserProfileToFirestore(user: UserAccount) {
-    val fs = cloudFirestore ?: return
+  internal fun syncUserProfileToFirestore(user: UserAccount) {
+    val overrideWriter = userProfileWriteBackendForTesting
+    val fs = if (overrideWriter == null) cloudFirestore ?: return else null
+    val updates = buildProfileSyncPayload(user)
+    val shouldWrite = synchronized(userProfileSyncLock) {
+      val previous = lastSyncedUserProfilePayloads[user.id]
+      if (previous == updates) {
+        false
+      } else {
+        lastSyncedUserProfilePayloads[user.id] = updates
+        true
+      }
+    }
+    if (!shouldWrite) return
+    if (overrideWriter != null) {
+      try {
+        overrideWriter(user.id, updates)
+      } catch (e: Exception) {
+        lastSyncedUserProfilePayloads.remove(user.id, updates)
+        Log.w(TAG, "Profile Firestore sync test backend notice: ${e.message}")
+      }
+      return
+    }
     coroutineScope.launch {
       try {
-        val updates = hashMapOf<String, Any>(
-          "bookmarkedBookIds" to user.bookmarkedBookIds.toList(),
-          "savedPaperIds" to user.savedPaperIds.toList(),
-          "savedMaterialIds" to user.savedMaterialIds.toList(),
-          "readingHistory" to user.readingHistory.map { mapReadingHistoryItem(it) },
-          "quizHistory" to user.quizHistory.map { mapQuizHistoryItem(it) },
-          "solvedMcqCount" to user.solvedMcqCount,
-          "studyStreakDays" to user.studyStreakDays,
-          "hoursLogged" to user.hoursLogged
-        )
-        fs.collection("users").document(user.id).update(updates)
+        fs!!.collection("users").document(user.id).update(updates)
+          .addOnFailureListener {
+            lastSyncedUserProfilePayloads.remove(user.id, updates)
+            Log.w(TAG, "Profile Firestore sync failed: ${it.message}")
+          }
       } catch (e: Exception) {
+        lastSyncedUserProfilePayloads.remove(user.id, updates)
         Log.w(TAG, "Profile Firestore sync notice: ${e.message}")
       }
     }

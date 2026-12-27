@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   createPushNotificationHandler,
+  hashUidShort,
   isUserEligibleForCampaign,
   isUserPreEligibleForCampaign,
   normalizeActionUrl
@@ -317,7 +318,14 @@ function createMockFirebaseEnvironment({
           }
         }
       }
-      return new Response(JSON.stringify({ writeResults: writes.map(() => ({})) }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          writeResults: writes.map((w) =>
+            w.update ? { updateTime: "2026-12-26T12:00:00.000Z" } : {}
+          )
+        }),
+        { status: 200 }
+      );
     }
 
     // 7. List user active FCM tokens GET /users/{uid}/fcm_tokens
@@ -1643,9 +1651,18 @@ test("Phase 3: Finalization budget reserve guarantees final PATCH runs even when
 
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.equal(body.status, "ACCEPTED_BY_FCM");
+    assert.equal(body.status, "PARTIAL_FAILURE");
+    assert.equal(body.fcmDeliveryStatus, "ACCEPTED_BY_FCM");
+    assert.equal(body.inboxPersistenceStatus, "PARTIAL");
+    assert.equal(body.inboxUpdateFailedCount, 1);
+    assert.ok((body.lastError || "").length > 0, "Expected non-empty redacted lastError on checkpoint flush failure");
+    assert.equal(body.lastError.includes("eyJhbGciOiJSUzI1NiJ9"), false);
+    assert.equal(body.lastError.includes("ya29.supersecret"), false);
+    assert.equal(body.lastError.includes("header.payload.sig"), false);
     assert.ok(body.subrequestsUsed <= 14);
-    assert.equal(state.campaigns.get("pub_flush_err_redact").fields.status.stringValue, "ACCEPTED_BY_FCM");
+    assert.equal(state.campaigns.get("pub_flush_err_redact").fields.status.stringValue, "PARTIAL_FAILURE");
+    assert.equal(state.campaigns.get("pub_flush_err_redact").fields.fcmDeliveryStatus.stringValue, "ACCEPTED_BY_FCM");
+    assert.equal(state.campaigns.get("pub_flush_err_redact").fields.inboxPersistenceStatus.stringValue, "PARTIAL");
 
     // Verify structured diagnostic logs were emitted and contain zero raw credentials/tokens
     const allLogs = capturedLogs.join("\n");
@@ -1667,7 +1684,7 @@ test("Phase 3: Finalization budget reserve guarantees final PATCH runs even when
 // PHASE 4B REGRESSION TESTS (FINALIZATION BUDGET, SEMESTER TARGETING, REVISION)
 // =============================================================================
 
-test("Phase 4B: GET /health exposes non-secret revision v3-phase4b and never leaks credentials", async () => {
+test("Phase 4B: GET /health exposes non-secret revision v3-phase4d and never leaks credentials", async () => {
   const fakeServiceAccount = JSON.stringify({
     client_email: "firebase-adminsdk-secret@nursing-library-79f9f.iam.gserviceaccount.com",
     private_key: "-----BEGIN PRIVATE KEY-----\nSUPER_SECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----"
@@ -1686,7 +1703,7 @@ test("Phase 4B: GET /health exposes non-secret revision v3-phase4b and never lea
   const rawText = await res.text();
   const body = JSON.parse(rawText);
   assert.equal(body.status, "healthy");
-  assert.equal(body.revision, "v3-phase4b");
+  assert.equal(body.revision, "v3-phase4d");
   assert.equal(body.configured, true);
   assert.equal(body.project, PROJECT_ID);
   assert.equal(body.subrequestBudget, 40);
@@ -2693,6 +2710,1026 @@ test("V3 preserves share.google actionUrl for manual_1798283612753_3343 path, po
     console.log = origLog;
   }
 });
+
+// =============================================================================
+// RELIABILITY REGRESSION TESTS (404 DIAGNOSTICS, COMMIT VERIFICATION, UID AUDIT)
+// =============================================================================
+
+test("Reliability: unknown route returns structured ENDPOINT_NOT_FOUND while missing campaign returns CAMPAIGN_NOT_FOUND with diagnostics", async () => {
+  const { fetchImpl } = createMockFirebaseEnvironment({
+    users: [{ uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true }],
+    campaigns: {}
+  });
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  // 1. Unknown route -> ENDPOINT_NOT_FOUND
+  const unknownRes = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/wrong-path", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: "camp_missing" })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(unknownRes.status, 404);
+  const unknownBody = await unknownRes.json();
+  assert.equal(unknownBody.code, "ENDPOINT_NOT_FOUND");
+  assert.equal(unknownBody.operation, "route_lookup");
+  assert.equal(unknownBody.path, "/wrong-path");
+  assert.equal(unknownBody.projectId, PROJECT_ID);
+  assert.equal(unknownBody.database, "(default)");
+
+  // 2. Missing campaign -> CAMPAIGN_NOT_FOUND
+  const missingRes = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: "camp_missing_xyz" })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(missingRes.status, 404);
+  const missingBody = await missingRes.json();
+  assert.equal(missingBody.code, "CAMPAIGN_NOT_FOUND");
+  assert.equal(missingBody.campaignId, "camp_missing_xyz");
+  assert.equal(missingBody.projectId, PROJECT_ID);
+  assert.equal(missingBody.database, "(default)");
+  assert.equal(missingBody.collection, "notification_campaigns");
+  assert.equal(missingBody.operation, "lookup_campaign");
+
+  // 3. Health check includes database
+  const healthRes = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/health", { method: "GET" }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(healthRes.status, 200);
+  const healthBody = await healthRes.json();
+  assert.equal(healthBody.database, "(default)");
+});
+
+test("Reliability: wrong FIREBASE_PROJECT_ID surfaces mismatched projectId in CAMPAIGN_NOT_FOUND", async () => {
+  const wrongProject = "wrong-firebase-project";
+  const observedUrls = [];
+  const fetchImpl = async (url, init = {}) => {
+    observedUrls.push(String(url));
+    if (String(url).includes(`/projects/${wrongProject}/databases/(default)/documents/users/admin_1`)) {
+      return new Response(
+        JSON.stringify({
+          name: `projects/${wrongProject}/databases/(default)/documents/users/admin_1`,
+          fields: { id: { stringValue: "admin_1" }, role: { stringValue: "ADMIN" }, isActive: { booleanValue: true } }
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: "camp_real_1" })
+    }),
+    { FIREBASE_PROJECT_ID: wrongProject, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(res.status, 404);
+  const body = await res.json();
+  assert.equal(body.code, "CAMPAIGN_NOT_FOUND");
+  assert.equal(body.projectId, wrongProject);
+  assert.equal(body.database, "(default)");
+  assert.equal(body.collection, "notification_campaigns");
+  assert.ok(observedUrls.some((u) => u.includes(`/projects/${wrongProject}/databases/(default)/documents/notification_campaigns/camp_real_1`)));
+});
+
+test("Reliability: incomplete writeResults on HTTP 200 does not count unverified inbox writes or report ACCEPTED_BY_FCM", async () => {
+  const { state, fetchImpl } = createMockFirebaseEnvironment({
+    users: [
+      { uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true },
+      { uid: "stu_1", role: "STUDENT", semesterOrYear: 2, isActive: true },
+      { uid: "stu_2", role: "STUDENT", semesterOrYear: 2, isActive: true }
+    ],
+    tokensByUid: {
+      stu_1: [{ tokenId: "t1", token: "fcm_token_incomplete_1_123456789" }],
+      stu_2: [{ tokenId: "t2", token: "fcm_token_incomplete_2_123456789" }]
+    },
+    campaigns: {
+      camp_incomplete_wr: makeCampaignDoc("camp_incomplete_wr", { targetSemesters: [2] })
+    },
+    commitResponder: ({ writes }) => {
+      const isCreate = writes.some((w) => w.currentDocument?.exists === false);
+      if (isCreate && writes.length === 2) {
+        // Persist only first doc and return only 1 writeResult despite HTTP 200
+        state.inboxDocs.set(writes[0].update.name, { name: writes[0].update.name, fields: writes[0].update.fields });
+        return new Response(
+          JSON.stringify({ writeResults: [{ updateTime: "2026-12-26T12:00:00.000Z" }] }),
+          { status: 200 }
+        );
+      }
+      return null;
+    }
+  });
+
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: "camp_incomplete_wr" })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.inboxWrittenCount, 1);
+  assert.equal(body.inboxWriteFailedCount, 1);
+  assert.equal(body.inboxPersistenceStatus, "PARTIAL");
+  assert.notEqual(body.status, "ACCEPTED_BY_FCM");
+  assert.equal(body.status, "PARTIAL_FAILURE");
+  assert.ok((body.lastError || "").length > 0, "Expected preserved inbox write error");
+});
+
+test("Reliability: HTTP 200 commit with invalid JSON or missing updateTime is treated as inbox write failure", async () => {
+  for (const scenario of [
+    { name: "invalid_json", body: "<html>not-json</html>" },
+    { name: "missing_write_results", body: JSON.stringify({}) },
+    { name: "missing_update_time", body: JSON.stringify({ writeResults: [{}] }) }
+  ]) {
+    const { state, fetchImpl } = createMockFirebaseEnvironment({
+      users: [
+        { uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true },
+        { uid: "stu_fail", role: "STUDENT", semesterOrYear: 2, isActive: true }
+      ],
+      tokensByUid: {
+        stu_fail: [{ tokenId: "tf1", token: `fcm_token_${scenario.name}_123456` }]
+      },
+      campaigns: {
+        [`camp_${scenario.name}`]: makeCampaignDoc(`camp_${scenario.name}`, { targetSemesters: [2] })
+      },
+      commitResponder: ({ writes }) => {
+        if (writes.some((w) => w.currentDocument?.exists === false)) {
+          return new Response(scenario.body, { status: 200 });
+        }
+        return null;
+      }
+    });
+
+    const handler = createPushNotificationHandler({
+      verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+      getServiceAccessTokenImpl: async () => "mock-sa-token",
+      fetchImpl
+    });
+
+    const res = await handler.fetch(
+      new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-admin-token" },
+        body: JSON.stringify({ campaignId: `camp_${scenario.name}` })
+      }),
+      { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+    );
+    assert.equal(res.status, 200, scenario.name);
+    const body = await res.json();
+    assert.equal(body.inboxWrittenCount, 0, `${scenario.name}: must not count unverified write`);
+    assert.equal(body.inboxWriteFailedCount, 1, `${scenario.name}: must record failure`);
+    assert.equal(body.inboxPersistenceStatus, "FAILED", scenario.name);
+    assert.notEqual(body.status, "ACCEPTED_BY_FCM", scenario.name);
+    assert.ok((body.lastError || "").length > 0, `${scenario.name}: must preserve lastError`);
+    assert.equal(state.inboxDocs.size, 0, `${scenario.name}: mock store must not contain doc`);
+  }
+});
+
+test("Reliability: post-push inbox checkpoint HTTP 500 or missing updateTime is surfaced, never hidden", async () => {
+  for (const mode of ["http_500", "missing_update_time"]) {
+    const { fetchImpl } = createMockFirebaseEnvironment({
+      users: [
+        { uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true },
+        { uid: "stu_cp", role: "STUDENT", semesterOrYear: 2, isActive: true }
+      ],
+      tokensByUid: {
+        stu_cp: [{ tokenId: "tcp1", token: `fcm_token_cp_${mode}_123456` }]
+      },
+      campaigns: {
+        [`camp_cp_${mode}`]: makeCampaignDoc(`camp_cp_${mode}`, { targetSemesters: [2] })
+      },
+      commitResponder: ({ writes }) => {
+        if (writes.some((w) => w.currentDocument?.exists === true)) {
+          if (mode === "http_500") {
+            return new Response(JSON.stringify({ error: { code: 500, message: "Internal error" } }), { status: 500 });
+          }
+          return new Response(JSON.stringify({ writeResults: [{}] }), { status: 200 });
+        }
+        return null;
+      }
+    });
+
+    const handler = createPushNotificationHandler({
+      verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+      getServiceAccessTokenImpl: async () => "mock-sa-token",
+      fetchImpl
+    });
+
+    const res = await handler.fetch(
+      new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-admin-token" },
+        body: JSON.stringify({ campaignId: `camp_cp_${mode}` })
+      }),
+      { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+    );
+    assert.equal(res.status, 200, mode);
+    const body = await res.json();
+    assert.equal(body.fcmDeliveryStatus, "ACCEPTED_BY_FCM", mode);
+    assert.equal(body.inboxPersistenceStatus, "PARTIAL", mode);
+    assert.equal(body.inboxUpdateFailedCount, 1, mode);
+    assert.equal(body.status, "PARTIAL_FAILURE", mode);
+    assert.ok((body.lastError || "").length > 0, `${mode}: lastError must not be cleared`);
+  }
+});
+
+test("Reliability: recipient UID hash diagnostics align across recipient, inbox, and FCM without leaking raw UID", async () => {
+  const rawUid = "sensitive_student_uid_987654321";
+  const expectedHash = await hashUidShort(rawUid);
+  assert.equal(expectedHash.length, 8);
+  assert.match(expectedHash, /^[0-9a-f]{8}$/);
+
+  const capturedLogs = [];
+  const origLog = console.log;
+  console.log = (...args) => capturedLogs.push(args.join(" "));
+  try {
+    const { state, fetchImpl } = createMockFirebaseEnvironment({
+      users: [
+        { uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true },
+        { uid: rawUid, role: "STUDENT", semesterOrYear: 2, isActive: true }
+      ],
+      tokensByUid: {
+        [rawUid]: [{ tokenId: "t_uid_1", token: "fcm_token_uid_hash_check_12345" }]
+      },
+      campaigns: {
+        camp_uid_hash: makeCampaignDoc("camp_uid_hash", { targetSemesters: [2] })
+      }
+    });
+
+    const handler = createPushNotificationHandler({
+      verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+      getServiceAccessTokenImpl: async () => "mock-sa-token",
+      fetchImpl
+    });
+
+    const res = await handler.fetch(
+      new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-admin-token" },
+        body: JSON.stringify({ campaignId: "camp_uid_hash" })
+      }),
+      { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, "ACCEPTED_BY_FCM");
+    assert.equal(body.uidSetsAligned, true);
+    assert.deepEqual(body.recipientUidHashes, [expectedHash]);
+    assert.deepEqual(body.inboxWrittenUidHashes, [expectedHash]);
+    assert.deepEqual(body.fcmTargetUidHashes, [expectedHash]);
+
+    const campFields = state.campaigns.get("camp_uid_hash").fields;
+    assert.equal(campFields.uidSetsAligned.booleanValue, true);
+    assert.equal(campFields.recipientUidHashes.arrayValue.values[0].stringValue, expectedHash);
+    assert.equal(campFields.inboxWrittenUidHashes.arrayValue.values[0].stringValue, expectedHash);
+    assert.equal(campFields.fcmTargetUidHashes.arrayValue.values[0].stringValue, expectedHash);
+
+    const responseText = JSON.stringify(body);
+    const logsText = capturedLogs.join("\n");
+    assert.equal(responseText.includes(rawUid), false, "Response must not leak raw UID");
+    assert.equal(logsText.includes(rawUid), false, "Logs must not leak raw UID");
+  } finally {
+    console.log = origLog;
+  }
+});
+
+test("Reliability: duplicate retries preserve a single inbox document with actionUrl intact", async () => {
+  const shareUrl = "https://share.google/1AW6WdRlF5Y6yPxqk";
+  const cid = "camp_retry_idempotent";
+  const camp = makeCampaignDoc(cid, { targetSemesters: [2] });
+  camp.fields.actionUrl = { stringValue: shareUrl };
+
+  const { state, fetchImpl } = createMockFirebaseEnvironment({
+    users: [
+      { uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true },
+      { uid: "stu_idem", role: "STUDENT", semesterOrYear: 2, isActive: true }
+    ],
+    tokensByUid: {
+      stu_idem: [{ tokenId: "t_idem", token: "fcm_token_idempotent_retry_12345" }]
+    },
+    campaigns: { [cid]: camp }
+  });
+
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  const first = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: cid, retry: false })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(first.status, 200);
+  const firstBody = await first.json();
+  assert.equal(firstBody.status, "ACCEPTED_BY_FCM");
+  assert.equal(state.inboxDocs.size, 1);
+
+  const second = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: cid, retry: true })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: "{}" }
+  );
+  assert.equal(second.status, 200);
+  assert.equal(state.inboxDocs.size, 1);
+  const doc = state.inboxDocs.get(`${DOC_ROOT}/users/stu_idem/notifications/${cid}`);
+  assert.ok(doc);
+  assert.equal(doc.fields.actionUrl?.stringValue, shareUrl);
+});
+
+test("Retry diagnostics: Worker reads exact existing Firestore campaign document path", async () => {
+  const observedUrls = [];
+  const cid = "manual_1798300000000_4242";
+  const { fetchImpl: baseFetch } = createMockFirebaseEnvironment({
+    users: [
+      { uid: "admin_1", role: "ADMIN", semesterOrYear: 1, isActive: true },
+      { uid: "stu_retry_1", role: "STUDENT", semesterOrYear: 2, isActive: true }
+    ],
+    tokensByUid: {
+      stu_retry_1: [{ tokenId: "t1", token: "fcm_token_retry_exact_path_123456" }]
+    },
+    campaigns: {
+      [cid]: makeCampaignDoc(cid, { title: "test", status: "QUEUED", targetSemesters: [2] })
+    }
+  });
+  const fetchImpl = async (url, init = {}) => {
+    observedUrls.push(String(url));
+    return baseFetch(url, init);
+  };
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: `  ${cid}  `, retry: true })
+    }),
+    {
+      FIREBASE_PROJECT_ID: PROJECT_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: PROJECT_ID, client_email: "svc@nursing-library-79f9f.iam.gserviceaccount.com" })
+    }
+  );
+
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.campaignId, cid);
+  assert.equal(body.status, "ACCEPTED_BY_FCM");
+  assert.ok(
+    observedUrls.includes(`https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/notification_campaigns/${cid}`),
+    `Expected exact campaign GET path; observed: ${observedUrls.join(", ")}`
+  );
+});
+
+test("Retry diagnostics: Worker distinguishes genuine CAMPAIGN_NOT_FOUND, infra 404, and mismatched service account project without leaking credentials", async () => {
+  const cid = "manual_missing_diag_1";
+  const makeEnvFetch = (status, bodyObj) => async (url) => {
+    if (String(url).includes(`/projects/${PROJECT_ID}/databases/(default)/documents/users/admin_1`)) {
+      return new Response(
+        JSON.stringify({
+          name: `projects/${PROJECT_ID}/databases/(default)/documents/users/admin_1`,
+          fields: { id: { stringValue: "admin_1" }, role: { stringValue: "ADMIN" }, isActive: { booleanValue: true } }
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify(bodyObj), { status });
+  };
+
+  // 1. Genuine missing document with mismatched service account project_id
+  const h1 = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl: makeEnvFetch(404, { error: { code: 404, status: "NOT_FOUND", message: `Document projects/${PROJECT_ID}/databases/(default)/documents/notification_campaigns/${cid} not found.` } })
+  });
+  const res1 = await h1.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: cid, retry: true })
+    }),
+    {
+      FIREBASE_PROJECT_ID: PROJECT_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        project_id: "other-project",
+        client_email: "secret-sa@other-project.iam.gserviceaccount.com",
+        private_key: "PRIVATE_KEY_MUST_NOT_LEAK"
+      })
+    }
+  );
+  assert.equal(res1.status, 404);
+  const raw1 = await res1.text();
+  const body1 = JSON.parse(raw1);
+  assert.equal(body1.code, "CAMPAIGN_NOT_FOUND");
+  assert.equal(body1.campaignId, cid);
+  assert.equal(body1.documentPath, `notification_campaigns/${cid}`);
+  assert.equal(body1.firestorePath, `projects/${PROJECT_ID}/databases/(default)/documents/notification_campaigns/${cid}`);
+  assert.equal(body1.upstreamStatus, 404);
+  assert.equal(body1.firestoreErrorStatus, "NOT_FOUND");
+  assert.equal(body1.serviceAccountMatchesProject, false);
+  assert.ok(!raw1.includes("secret-sa@other-project.iam.gserviceaccount.com"));
+  assert.ok(!raw1.includes("PRIVATE_KEY_MUST_NOT_LEAK"));
+
+  // 2. Database/project missing 404 -> FIRESTORE_RESOURCE_NOT_FOUND
+  const h2 = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl: makeEnvFetch(404, { error: { code: 404, status: "NOT_FOUND", message: "The database (default) does not exist for project nursing-library-79f9f" } })
+  });
+  const res2 = await h2.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: cid, retry: true })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: PROJECT_ID }) }
+  );
+  assert.equal(res2.status, 404);
+  const body2 = await res2.json();
+  assert.equal(body2.code, "FIRESTORE_RESOURCE_NOT_FOUND");
+  assert.equal(body2.serviceAccountMatchesProject, true);
+});
+
+test("Retry diagnostics: Firestore 403 PERMISSION_DENIED returns HTTP 403 FIRESTORE_PERMISSION_DENIED distinctly from 404", async () => {
+  const cid = "manual_perm_403";
+  const fetchImpl = async (url) => {
+    if (String(url).includes(`/projects/${PROJECT_ID}/databases/(default)/documents/users/admin_1`)) {
+      return new Response(
+        JSON.stringify({
+          name: `projects/${PROJECT_ID}/databases/(default)/documents/users/admin_1`,
+          fields: { id: { stringValue: "admin_1" }, role: { stringValue: "ADMIN" }, isActive: { booleanValue: true } }
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "Missing or insufficient permissions for admin@nursing.org uid=raw_uid_403 Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+        }
+      }),
+      { status: 403 }
+    );
+  };
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: cid, retry: true })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: PROJECT_ID }) }
+  );
+  assert.equal(res.status, 403);
+  const raw = await res.text();
+  const body = JSON.parse(raw);
+  assert.equal(body.code, "FIRESTORE_PERMISSION_DENIED");
+  assert.equal(body.retryable, false);
+  assert.equal(body.upstreamStatus, 403);
+  assert.equal(body.firestoreErrorStatus, "PERMISSION_DENIED");
+  assert.equal(body.campaignId, cid);
+  assert.ok(!raw.includes("admin@nursing.org"));
+  assert.ok(!raw.includes("raw_uid_403"));
+  assert.ok(!raw.includes("eyJhbGciOiJIUzI1NiJ9.payload.sig"));
+});
+
+// -----------------------------------------------------------------------------
+// POST /delete-campaign & Anti-Recreation Regression Tests (v3-phase4d)
+// -----------------------------------------------------------------------------
+
+function createDeleteTestEnv({
+  callerRole = "ADMIN",
+  callerActive = true,
+  initialCampaign = null,
+  inboxDocs = [],
+  failQueryStatus = 0,
+  failQueryMessage = "",
+  failCommitOnCall = 0,
+  unexpectedQueryPaths = null,
+  deleteBatchSize = 200,
+  maxSubrequestsPerInvocation = 40,
+  nowMs = 1760000000000
+} = {}) {
+  const docRoot = `projects/${PROJECT_ID}/databases/(default)/documents`;
+  const calls = [];
+  const store = new Map();
+  let commitCallCount = 0;
+
+  if (initialCampaign) {
+    store.set(`${docRoot}/notification_campaigns/${initialCampaign.id}`, {
+      name: `${docRoot}/notification_campaigns/${initialCampaign.id}`,
+      updateTime: initialCampaign.updateTime || new Date(nowMs - 10000).toISOString(),
+      fields: {
+        id: { stringValue: initialCampaign.id },
+        status: { stringValue: initialCampaign.status || "QUEUED" },
+        targetUserCount: { integerValue: String(initialCampaign.targetUserCount ?? 0) },
+        inboxWrittenCount: { integerValue: String(initialCampaign.inboxWrittenCount ?? 0) },
+        fcmAcceptedCount: { integerValue: String(initialCampaign.fcmAcceptedCount ?? 0) },
+        deleteDeletedCount: { integerValue: String(initialCampaign.deleteDeletedCount ?? 0) },
+        deleteLastError: { stringValue: initialCampaign.deleteLastError || "" },
+        updatedAt: { timestampValue: initialCampaign.updatedAtIso || new Date(nowMs - 10000).toISOString() }
+      }
+    });
+  }
+
+  for (const item of inboxDocs) {
+    const path = `${docRoot}/users/${item.uid}/notifications/${item.campaignId}`;
+    store.set(path, {
+      name: path,
+      fields: {
+        campaignId: { stringValue: item.campaignId }
+      }
+    });
+  }
+
+  const fetchImpl = async (rawUrl, init = {}) => {
+    const url = String(rawUrl);
+    const method = (init.method || "GET").toUpperCase();
+    const bodyText = init.body ? String(init.body) : "";
+    calls.push({ url, method, bodyText });
+
+    // Caller admin profile check
+    if (method === "GET" && url.includes("/users/")) {
+      const uid = decodeURIComponent(url.split("/users/")[1].split("?")[0]);
+      if (uid === "caller_uid") {
+        return new Response(
+          JSON.stringify({
+            name: `${docRoot}/users/caller_uid`,
+            fields: {
+              role: { stringValue: callerRole },
+              isActive: { booleanValue: callerActive }
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ error: { code: 404, status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    // collectionGroup :runQuery
+    if (method === "POST" && url.endsWith(":runQuery")) {
+      if (failQueryStatus > 0) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: failQueryStatus,
+              status: failQueryStatus === 400 ? "FAILED_PRECONDITION" : "INTERNAL",
+              message: failQueryMessage || "Query failed"
+            }
+          }),
+          { status: failQueryStatus }
+        );
+      }
+      const parsed = JSON.parse(bodyText);
+      const q = parsed.structuredQuery || {};
+      const campaignFilter = q?.where?.fieldFilter?.value?.stringValue || "";
+      const limit = Number(q?.limit || 200);
+      if (unexpectedQueryPaths) {
+        return new Response(
+          JSON.stringify(unexpectedQueryPaths.map((name) => ({ document: { name } }))),
+          { status: 200 }
+        );
+      }
+      const matched = [];
+      for (const [docName, doc] of store.entries()) {
+        if (!docName.includes("/notifications/")) continue;
+        if (doc?.fields?.campaignId?.stringValue === campaignFilter) {
+          matched.push({ document: { name: docName } });
+        }
+        if (matched.length >= limit) break;
+      }
+      return new Response(JSON.stringify(matched), { status: 200 });
+    }
+
+    // Batch delete :commit
+    if (method === "POST" && url.endsWith(":commit")) {
+      commitCallCount += 1;
+      if (failCommitOnCall > 0 && commitCallCount === failCommitOnCall) {
+        return new Response(
+          JSON.stringify({
+            error: { code: 503, status: "UNAVAILABLE", message: "Transient Firestore outage" }
+          }),
+          { status: 503 }
+        );
+      }
+      const parsed = JSON.parse(bodyText);
+      const writes = Array.isArray(parsed?.writes) ? parsed.writes : [];
+      const writeResults = [];
+      for (const w of writes) {
+        if (w.delete) {
+          store.delete(w.delete);
+          writeResults.push({});
+        } else {
+          writeResults.push({ updateTime: new Date(nowMs).toISOString() });
+        }
+      }
+      return new Response(JSON.stringify({ writeResults }), { status: 200 });
+    }
+
+    // Campaign GET / PATCH / DELETE
+    if (url.includes("/notification_campaigns/")) {
+      const idPart = decodeURIComponent(url.split("/notification_campaigns/")[1].split("?")[0]);
+      const docPath = `${docRoot}/notification_campaigns/${idPart}`;
+      const existing = store.get(docPath);
+
+      if (method === "GET") {
+        if (!existing) {
+          return new Response(
+            JSON.stringify({ error: { code: 404, status: "NOT_FOUND", message: `Document ${docPath} not found.` } }),
+            { status: 404 }
+          );
+        }
+        return new Response(JSON.stringify(existing), { status: 200 });
+      }
+
+      if (method === "PATCH") {
+        if (!existing) {
+          return new Response(
+            JSON.stringify({ error: { code: 404, status: "NOT_FOUND", message: "Missing doc" } }),
+            { status: 404 }
+          );
+        }
+        const body = JSON.parse(bodyText);
+        const merged = {
+          ...existing,
+          updateTime: new Date(nowMs + 1000).toISOString(),
+          fields: { ...(existing.fields || {}), ...(body.fields || {}) }
+        };
+        store.set(docPath, merged);
+        return new Response(JSON.stringify(merged), { status: 200 });
+      }
+
+      if (method === "DELETE") {
+        if (!existing) {
+          return new Response(
+            JSON.stringify({ error: { code: 404, status: "NOT_FOUND" } }),
+            { status: 404 }
+          );
+        }
+        store.delete(docPath);
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    }
+
+    return new Response(JSON.stringify({ error: { message: `Unhandled mock URL: ${method} ${url}` } }), { status: 500 });
+  };
+
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "caller_uid" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl,
+    nowMsImpl: () => nowMs,
+    deleteBatchSize,
+    maxSubrequestsPerInvocation
+  });
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: PROJECT_ID })
+  };
+
+  return { handler, env, store, calls, docRoot };
+}
+
+test("POST /delete-campaign rejects non-admin and inactive admin callers with 403", async () => {
+  for (const cfg of [{ callerRole: "STUDENT", callerActive: true }, { callerRole: "ADMIN", callerActive: false }]) {
+    const { handler, env, store, docRoot } = createDeleteTestEnv({
+      ...cfg,
+      initialCampaign: { id: "camp_guard", status: "QUEUED" }
+    });
+    const res = await handler.fetch(
+      new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-token" },
+        body: JSON.stringify({ campaignId: "camp_guard" })
+      }),
+      env
+    );
+    assert.equal(res.status, 403);
+    assert.ok(store.has(`${docRoot}/notification_campaigns/camp_guard`));
+  }
+});
+
+test("POST /delete-campaign blocks ALL PROCESSING campaigns (active and stale >= 90s)", async () => {
+  const nowMs = 1760000000000;
+  for (const ageMs of [10_000, 300_000]) {
+    const { handler, env, calls, store, docRoot } = createDeleteTestEnv({
+      nowMs,
+      initialCampaign: {
+        id: "camp_proc",
+        status: "PROCESSING",
+        updatedAtIso: new Date(nowMs - ageMs).toISOString()
+      }
+    });
+    const res = await handler.fetch(
+      new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-token" },
+        body: JSON.stringify({ campaignId: "camp_proc" })
+      }),
+      env
+    );
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.code, "CAMPAIGN_PROCESSING");
+    assert.equal(body.retryable, false);
+    assert.ok(store.has(`${docRoot}/notification_campaigns/camp_proc`));
+    assert.equal(calls.some((c) => c.url.endsWith(":runQuery")), false);
+  }
+});
+
+test("POST /delete-campaign always runs exact collectionGroup query even for QUEUED with 0 counters", async () => {
+  const { handler, env, store, calls, docRoot } = createDeleteTestEnv({
+    initialCampaign: {
+      id: "camp_hidden_inbox",
+      status: "QUEUED",
+      targetUserCount: 0,
+      inboxWrittenCount: 0,
+      fcmAcceptedCount: 0
+    },
+    inboxDocs: [
+      { uid: "student_1", campaignId: "camp_hidden_inbox" },
+      { uid: "student_2", campaignId: "camp_hidden_inbox" },
+      { uid: "student_1", campaignId: "camp_other" }
+    ]
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-token" },
+      body: JSON.stringify({ campaignId: "camp_hidden_inbox" })
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.deleted, true);
+  assert.equal(body.completed, true);
+  assert.equal(body.deletedInboxCount, 2);
+
+  // Verify exact collectionGroup filter & __name__ projection
+  const queryCall = calls.find((c) => c.url.endsWith(":runQuery"));
+  assert.ok(queryCall, "Expected :runQuery to be invoked even when counters are 0");
+  const queryJson = JSON.parse(queryCall.bodyText);
+  assert.equal(queryJson.structuredQuery.from[0].collectionId, "notifications");
+  assert.equal(queryJson.structuredQuery.from[0].allDescendants, true);
+  assert.equal(queryJson.structuredQuery.where.fieldFilter.field.fieldPath, "campaignId");
+  assert.equal(queryJson.structuredQuery.where.fieldFilter.op, "EQUAL");
+  assert.equal(queryJson.structuredQuery.where.fieldFilter.value.stringValue, "camp_hidden_inbox");
+  assert.deepEqual(queryJson.structuredQuery.select.fields, [{ fieldPath: "__name__" }]);
+
+  // Verify inbox docs deleted BEFORE campaign doc
+  const commitIdx = calls.findIndex((c) => c.url.endsWith(":commit"));
+  const deleteCampaignIdx = calls.findIndex((c) => c.method === "DELETE" && c.url.includes("/notification_campaigns/camp_hidden_inbox"));
+  assert.ok(commitIdx >= 0 && deleteCampaignIdx > commitIdx);
+  assert.ok(calls[deleteCampaignIdx].url.includes("currentDocument.exists=true"));
+
+  // Other campaign inbox doc remains untouched
+  assert.equal(store.has(`${docRoot}/users/student_1/notifications/camp_hidden_inbox`), false);
+  assert.equal(store.has(`${docRoot}/users/student_2/notifications/camp_hidden_inbox`), false);
+  assert.equal(store.has(`${docRoot}/notification_campaigns/camp_hidden_inbox`), false);
+  assert.equal(store.has(`${docRoot}/users/student_1/notifications/camp_other`), true);
+});
+
+test("POST /delete-campaign aborts without deleting when query returns unexpected paths", async () => {
+  const docRoot = `projects/${PROJECT_ID}/databases/(default)/documents`;
+  const { handler, env, store, calls } = createDeleteTestEnv({
+    initialCampaign: { id: "camp_safe", status: "SENT" },
+    unexpectedQueryPaths: [
+      `${docRoot}/users/student_1/notifications/camp_safe`,
+      `${docRoot}/users/student_1/notifications/camp_WRONG`,
+      `${docRoot}/other_collection/doc1`
+    ]
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-token" },
+      body: JSON.stringify({ campaignId: "camp_safe" })
+    }),
+    env
+  );
+  assert.equal(res.status, 500);
+  const body = await res.json();
+  assert.equal(body.code, "UNEXPECTED_INBOX_PATH");
+  assert.equal(body.status, "DELETING");
+  assert.equal(calls.some((c) => c.url.endsWith(":commit")), false);
+  assert.equal(calls.some((c) => c.method === "DELETE"), false);
+  assert.equal(store.get(`${docRoot}/notification_campaigns/camp_safe`).fields.status.stringValue, "DELETING");
+});
+
+test("POST /delete-campaign checkpoints DELETING on partial :commit failure and resumes to completion", async () => {
+  const { handler, env, store, docRoot } = createDeleteTestEnv({
+    initialCampaign: { id: "camp_resume", status: "FAILED" },
+    inboxDocs: [
+      { uid: "u1", campaignId: "camp_resume" },
+      { uid: "u2", campaignId: "camp_resume" },
+      { uid: "u3", campaignId: "camp_resume" }
+    ],
+    deleteBatchSize: 1,
+    failCommitOnCall: 2
+  });
+
+  // First call: deletes u1, fails committing u2, checkpoints DELETING with deleteDeletedCount=1
+  const res1 = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-token" },
+      body: JSON.stringify({ campaignId: "camp_resume" })
+    }),
+    env
+  );
+  assert.equal(res1.status, 503);
+  const body1 = await res1.json();
+  assert.equal(body1.status, "DELETING");
+  assert.equal(body1.hasMore, true);
+  assert.equal(body1.deletedInboxCount, 1);
+  assert.equal(store.get(`${docRoot}/notification_campaigns/camp_resume`).fields.status.stringValue, "DELETING");
+  assert.equal(store.get(`${docRoot}/notification_campaigns/camp_resume`).fields.deleteDeletedCount.integerValue, "1");
+
+  // Second call resumes cleanly and deletes remaining 2 + campaign doc
+  const res2 = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-token" },
+      body: JSON.stringify({ campaignId: "camp_resume" })
+    }),
+    env
+  );
+  assert.equal(res2.status, 200);
+  const body2 = await res2.json();
+  assert.equal(body2.ok, true);
+  assert.equal(body2.deleted, true);
+  assert.equal(body2.completed, true);
+  assert.equal(body2.deletedInboxCount, 3);
+  assert.equal(store.has(`${docRoot}/notification_campaigns/camp_resume`), false);
+});
+
+test("POST /delete-campaign reports MISSING_COLLECTION_GROUP_INDEX when Firestore requires index", async () => {
+  const { handler, env, store, docRoot } = createDeleteTestEnv({
+    initialCampaign: { id: "camp_idx", status: "SENT" },
+    failQueryStatus: 400,
+    failQueryMessage: "The query requires a COLLECTION_GROUP_ASC index for collection notifications and field campaignId."
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/delete-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-token" },
+      body: JSON.stringify({ campaignId: "camp_idx" })
+    }),
+    env
+  );
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.equal(body.code, "MISSING_COLLECTION_GROUP_INDEX");
+  assert.equal(body.retryable, false);
+  assert.equal(body.status, "DELETING");
+  assert.equal(store.get(`${docRoot}/notification_campaigns/camp_idx`).fields.status.stringValue, "DELETING");
+});
+
+test("POST /dispatch-campaign refuses DELETING campaigns with 409 CAMPAIGN_DELETING and zero PATCH calls", async () => {
+  const { handler, env, calls } = createDeleteTestEnv({
+    initialCampaign: { id: "camp_deleting", status: "DELETING" }
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-token" },
+      body: JSON.stringify({ campaignId: "camp_deleting", retry: true })
+    }),
+    env
+  );
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.equal(body.code, "CAMPAIGN_DELETING");
+  assert.equal(calls.some((c) => c.method === "PATCH"), false);
+  assert.equal(calls.some((c) => c.url.endsWith(":commit")), false);
+});
+
+test("POST /dispatch-campaign never recreates campaign when finalization PATCH returns 404/412", async () => {
+  const docRoot = `projects/${PROJECT_ID}/databases/(default)/documents`;
+  const patchUrls = [];
+  let patchCount = 0;
+
+  const fetchImpl = async (rawUrl, init = {}) => {
+    const url = String(rawUrl);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (method === "GET" && url.includes("/users/admin_1")) {
+      return new Response(
+        JSON.stringify({
+          name: `${docRoot}/users/admin_1`,
+          fields: { role: { stringValue: "ADMIN" }, isActive: { booleanValue: true } }
+        }),
+        { status: 200 }
+      );
+    }
+    if (method === "GET" && url.includes("/notification_campaigns/camp_gone")) {
+      return new Response(
+        JSON.stringify({
+          name: `${docRoot}/notification_campaigns/camp_gone`,
+          updateTime: "2026-01-01T00:00:00.000Z",
+          fields: {
+            id: { stringValue: "camp_gone" },
+            title: { stringValue: "Deleted mid-flight" },
+            body: { stringValue: "Body" },
+            category: { stringValue: "ANNOUNCEMENT" },
+            audienceType: { stringValue: "ALL_STUDENTS_AND_TEACHERS" },
+            status: { stringValue: "QUEUED" }
+          }
+        }),
+        { status: 200 }
+      );
+    }
+    if (method === "PATCH" && url.includes("/notification_campaigns/camp_gone")) {
+      patchUrls.push(url);
+      patchCount += 1;
+      if (patchCount === 1) {
+        return new Response(JSON.stringify({ name: `${docRoot}/notification_campaigns/camp_gone` }), { status: 200 });
+      }
+      // Campaign deleted before finalization PATCH -> simulate 404
+      return new Response(JSON.stringify({ error: { code: 404, status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (method === "GET" && url.includes("/users?pageSize=")) {
+      return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: { message: `Unhandled ${method} ${url}` } }), { status: 500 });
+  };
+
+  const handler = createPushNotificationHandler({
+    verifyIdTokenImpl: async () => ({ sub: "admin_1" }),
+    getServiceAccessTokenImpl: async () => "mock-sa-token",
+    fetchImpl
+  });
+
+  const res = await handler.fetch(
+    new Request("https://push.nursinglibrary.workers.dev/dispatch-campaign", {
+      method: "POST",
+      headers: { Authorization: "Bearer valid-admin-token" },
+      body: JSON.stringify({ campaignId: "camp_gone" })
+    }),
+    { FIREBASE_PROJECT_ID: PROJECT_ID, FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: PROJECT_ID }) }
+  );
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.equal(body.code, "CAMPAIGN_NOT_FOUND");
+  assert.equal(body.retryable, false);
+  // Lock + finalization PATCH both happened; finalization PATCH enforced currentDocument.exists=true and was NOT retried
+  assert.equal(patchCount, 2);
+  assert.ok(patchUrls[1].includes("currentDocument.exists=true"));
+});
+
+
 
 
 

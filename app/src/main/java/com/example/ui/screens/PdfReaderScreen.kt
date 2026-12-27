@@ -48,9 +48,13 @@ import com.example.data.BookPdfLoadResult
 import com.example.data.BookSourceType
 import com.example.data.GoogleDriveLinkHelper
 import com.example.data.PdfPageDocument
+import com.example.data.ReadingProgressSyncController
 import com.example.data.ResearchPdfDownloadResult
 import com.example.data.ResearchPdfHelper
 import com.example.data.BoundedPdfBitmapCache
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.Book
 import com.example.data.model.OfflineDocumentType
 import com.example.data.model.PdfPageContent
@@ -219,6 +223,7 @@ fun PdfReaderScreen(
           null
         },
         onPageChanged = { page, total -> viewModel.setReaderPage(page, total, book.id) },
+        onPersistReadingProgress = { page, total -> viewModel.persistReaderProgressToCloud(book.id, page, total) },
         getLastReadPage = { viewModel.getLastReadPage(book.id) }
       )
     } else {
@@ -681,6 +686,7 @@ internal data class NativePdfReaderConfig(
   val onCancelDownload: () -> Unit = {},
   val onOpenExternally: (() -> Result<Unit>)? = null,
   val onPageChanged: (page: Int, total: Int) -> Unit,
+  val onPersistReadingProgress: ((page: Int, total: Int) -> Unit)? = null,
   val getLastReadPage: () -> Int
 )
 
@@ -730,6 +736,7 @@ internal fun NativeBookPdfReaderContent(
       null
     },
     onPageChanged = { page, total -> viewModel.setReaderPage(page, total, book.id) },
+    onPersistReadingProgress = { page, total -> viewModel.persistReaderProgressToCloud(book.id, page, total) },
     getLastReadPage = { viewModel.getLastReadPage(book.id) }
   )
 
@@ -757,6 +764,10 @@ internal fun NativeBookPdfReaderContent(
   var restoredInitialPage by remember(storageKey, reloadTrigger) { mutableStateOf(1) }
   var restoredScrollFraction by remember(storageKey, reloadTrigger) { mutableStateOf(0f) }
   var hasRestoredPosition by remember(storageKey, reloadTrigger) { mutableStateOf(false) }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val syncController = remember(storageKey) { ReadingProgressSyncController() }
+  var lastObservedPage by remember(storageKey) { mutableStateOf<Int?>(null) }
+  var observedPageForSync by remember(storageKey) { mutableStateOf<Int?>(null) }
 
   val activeVisiblePage by remember(listState, totalPages, hasRestoredPosition, restoredInitialPage) {
     derivedStateOf {
@@ -833,6 +844,9 @@ internal fun NativeBookPdfReaderContent(
         }
         pdfDocument = doc
         totalPages = doc.pageCount
+        lastObservedPage = initialPage
+        observedPageForSync = initialPage
+        syncController.onInitialPageLoaded(initialPage)
         effectiveConfig.onPageChanged(initialPage, doc.pageCount)
         isLoadingPdf = false
       }
@@ -857,7 +871,8 @@ internal fun NativeBookPdfReaderContent(
     hasRestoredPosition = true
   }
 
-  // Track visible page continuously and persist exact reading position as scrolling settles
+  // Track visible page continuously and persist exact reading position locally as scrolling settles.
+  // Cloud Firestore writes are deferred to the ReadingProgressSyncController (10s stay, 60s min interval).
   LaunchedEffect(pdfDocument, totalPages, hasRestoredPosition, storageKey) {
     if (pdfDocument == null || totalPages <= 0 || !hasRestoredPosition) return@LaunchedEffect
     snapshotFlow {
@@ -867,10 +882,49 @@ internal fun NativeBookPdfReaderContent(
         listState.isScrollInProgress
       )
     }.collect { (page, scrollFraction, scrolling) ->
-      effectiveConfig.onPageChanged(page, totalPages)
+      if (page != lastObservedPage) {
+        lastObservedPage = page
+        observedPageForSync = page
+        effectiveConfig.onPageChanged(page, totalPages)
+        syncController.onPageObserved(page, System.currentTimeMillis())
+      }
       if (!scrolling) {
         BookDownloadManager.saveLastReadPosition(storageKey, page, scrollFraction, totalPages)
       }
+    }
+  }
+
+  // Schedule throttled Firestore progress write when the user stays on a new page for 10s (at most 1/60s).
+  val latestOnPersistReadingProgress by rememberUpdatedState(effectiveConfig.onPersistReadingProgress)
+  LaunchedEffect(observedPageForSync, hasRestoredPosition, storageKey, totalPages) {
+    if (!hasRestoredPosition || totalPages <= 0) return@LaunchedEffect
+    while (true) {
+      val waitMs = syncController.delayUntilNextEligibleWriteMs(System.currentTimeMillis()) ?: break
+      if (waitMs > 0L) {
+        delay(waitMs)
+      }
+      val pageToSync = syncController.tryCommitScheduled(System.currentTimeMillis())
+      if (pageToSync != null) {
+        latestOnPersistReadingProgress?.invoke(pageToSync, totalPages)
+        break
+      }
+    }
+  }
+
+  // Flush any unsaved changed reading page when the app moves to the background.
+  DisposableEffect(lifecycleOwner, storageKey, totalPages) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_STOP && totalPages > 0 && hasRestoredPosition) {
+        val currentPageToFlush = lastObservedPage ?: computeDominantVisiblePage(listState, totalPages)
+        val pageToSync = syncController.flushOnExitOrBackground(currentPageToFlush, System.currentTimeMillis())
+        if (pageToSync != null) {
+          latestOnPersistReadingProgress?.invoke(pageToSync, totalPages)
+        }
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
     }
   }
 
@@ -882,6 +936,10 @@ internal fun NativeBookPdfReaderContent(
         val lastFraction = computeCurrentPageScrollFraction(listState)
         BookDownloadManager.saveLastReadPosition(storageKey, lastPage, lastFraction, totalPages)
         effectiveConfig.onPageChanged(lastPage, totalPages)
+        val pageToSync = syncController.flushOnExitOrBackground(lastPage, System.currentTimeMillis())
+        if (pageToSync != null) {
+          latestOnPersistReadingProgress?.invoke(pageToSync, totalPages)
+        }
       }
       pageBitmapCache.clear()
       try { pdfDocument?.close() } catch (_: Exception) {}
@@ -1288,6 +1346,9 @@ internal fun NativeBookPdfReaderContent(
               readerScope.launch {
                 listState.scrollToItem(clampedTarget - 1, 0)
                 BookDownloadManager.saveLastReadPosition(storageKey, clampedTarget, 0f, totalPages)
+                lastObservedPage = clampedTarget
+                observedPageForSync = clampedTarget
+                syncController.onPageObserved(clampedTarget, System.currentTimeMillis())
                 effectiveConfig.onPageChanged(clampedTarget, totalPages)
               }
             }

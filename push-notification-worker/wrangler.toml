@@ -1,4 +1,4 @@
-name = "nursing-library-push-notifications"
+name = "holy-dust-67cdnursing-library-push"
 main = "src/index.js"
 compatibility_date = "2024-11-18"
 compatibility_flags = ["nodejs_compat"]

@@ -38,6 +38,7 @@ import com.example.data.notifications.NotificationCampaignStatus
 import com.example.data.notifications.NotificationCategory
 import com.example.data.notifications.NotificationLinkValidator
 import com.example.data.notifications.NotificationTargetMode
+import com.example.data.notifications.PushCampaignDeleteResult
 import com.example.ui.theme.AmberAlert
 import com.example.ui.theme.RoseAlert
 import com.example.ui.theme.SageAccent
@@ -81,7 +82,11 @@ fun AdminNotificationManagementSection(
     audienceType: NotificationAudienceType,
     targetSemesters: List<Int>,
     actionUrl: String?
-  ) -> Result<NotificationCampaign>)? = null
+  ) -> Result<NotificationCampaign>)? = null,
+  onDeleteCampaign: (suspend (
+    campaignId: String,
+    onProgress: (deletedInboxCount: Int) -> Unit
+  ) -> Result<PushCampaignDeleteResult.Deleted>)? = null
 ) {
   val colorScheme = MaterialTheme.colorScheme
   val scope = rememberCoroutineScope()
@@ -136,6 +141,9 @@ fun AdminNotificationManagementSection(
   var formError by remember { mutableStateOf<String?>(null) }
   var isSending by remember { mutableStateOf(false) }
   var retryingCampaignId by remember { mutableStateOf<String?>(null) }
+  var pendingDeleteCampaign by remember { mutableStateOf<NotificationCampaign?>(null) }
+  var deletingCampaignId by remember { mutableStateOf<String?>(null) }
+  var deletingProgressCount by remember { mutableStateOf(0) }
 
   val nowMillis = nowMillisProvider()
   val campaignsById = remember(campaigns) { campaigns.associateBy { it.id } }
@@ -937,8 +945,10 @@ fun AdminNotificationManagementSection(
           campaign = campaign,
           isStaleProcessing = campaign.isStaleProcessing(nowMillis = nowMillis),
           isRetrying = retryingCampaignId == campaign.id || isRecoveringStranded,
+          isDeleting = deletingCampaignId == campaign.id,
+          deletingProgressCount = if (deletingCampaignId == campaign.id) deletingProgressCount else campaign.deleteDeletedCount,
           onRetryClick = {
-            if (retryingCampaignId != null || isRecoveringStranded) return@AdminCampaignCard
+            if (retryingCampaignId != null || deletingCampaignId != null || isRecoveringStranded) return@AdminCampaignCard
             retryingCampaignId = campaign.id
             scope.launch {
               val res = try {
@@ -963,10 +973,98 @@ fun AdminNotificationManagementSection(
                 onFeedback(res.exceptionOrNull()?.message ?: "Retry failed.", true)
               }
             }
+          },
+          onDeleteClick = if (onDeleteCampaign != null) {
+            {
+              if (deletingCampaignId == null && retryingCampaignId == null && !isRecoveringStranded &&
+                campaign.status != NotificationCampaignStatus.PROCESSING
+              ) {
+                pendingDeleteCampaign = campaign
+              }
+            }
+          } else {
+            null
           }
         )
       }
     }
+  }
+
+  pendingDeleteCampaign?.let { targetCampaign ->
+    val isResuming = targetCampaign.status == NotificationCampaignStatus.DELETING
+    AlertDialog(
+      onDismissRequest = {
+        if (deletingCampaignId == null) pendingDeleteCampaign = null
+      },
+      modifier = Modifier.testTag("admin_notif_delete_dialog"),
+      title = {
+        Text(
+          text = if (isResuming) "Resume Campaign Delete?" else "Delete Campaign?",
+          fontWeight = FontWeight.Bold
+        )
+      },
+      text = {
+        Text(
+          text = buildString {
+            append("\"${targetCampaign.title}\" will be checked against recipient inboxes on the server (ignoring cached counters). ")
+            append("Any matching student inbox notifications will be removed first, then the campaign record will be deleted permanently. ")
+            append("Pending retries and auto-recovery will be cancelled.")
+            if (isResuming && targetCampaign.deleteDeletedCount > 0) {
+              append("\n\nAlready removed: ${targetCampaign.deleteDeletedCount} inbox notification(s).")
+            }
+          },
+          style = MaterialTheme.typography.bodyMedium
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val deleteHandler = onDeleteCampaign ?: return@Button
+            val targetId = targetCampaign.id
+            val targetTitle = targetCampaign.title
+            pendingDeleteCampaign = null
+            deletingCampaignId = targetId
+            deletingProgressCount = targetCampaign.deleteDeletedCount
+            scope.launch {
+              val res = try {
+                deleteHandler(targetId) { count ->
+                  deletingProgressCount = count
+                }
+              } finally {
+                deletingCampaignId = null
+              }
+              if (res.isSuccess) {
+                val info = res.getOrThrow()
+                val msg = if (info.deletedInboxCount > 0) {
+                  "Deleted \"$targetTitle\" and ${info.deletedInboxCount} recipient inbox notification(s)."
+                } else {
+                  "Deleted \"$targetTitle\" from history."
+                }
+                onFeedback(msg, false)
+              } else {
+                onFeedback(res.exceptionOrNull()?.message ?: "Failed to delete campaign.", true)
+              }
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = RoseAlert),
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("admin_notif_confirm_delete_btn")
+        ) {
+          Text(if (isResuming) "Resume Delete" else "Delete Permanently", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { pendingDeleteCampaign = null },
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("admin_notif_cancel_delete_btn")
+        ) {
+          Text("Cancel")
+        }
+      }
+    )
   }
 }
 
@@ -976,7 +1074,10 @@ private fun AdminCampaignCard(
   campaign: NotificationCampaign,
   isStaleProcessing: Boolean,
   isRetrying: Boolean,
-  onRetryClick: () -> Unit
+  isDeleting: Boolean = false,
+  deletingProgressCount: Int = 0,
+  onRetryClick: () -> Unit,
+  onDeleteClick: (() -> Unit)? = null
 ) {
   val colorScheme = MaterialTheme.colorScheme
   val (statusBg, statusFg) = campaignStatusColors(campaign.status)
@@ -1167,26 +1268,99 @@ private fun AdminCampaignCard(
         )
       }
 
-      if (canRetryNow) {
-        OutlinedButton(
-          onClick = onRetryClick,
-          enabled = !isRetrying,
-          modifier = Modifier
-            .defaultMinSize(minHeight = 48.dp)
-            .testTag("admin_notif_retry_${campaign.id}"),
-          shape = RoundedCornerShape(8.dp)
-        ) {
-          if (isRetrying) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Retrying...")
-          } else {
-            Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = if (isStaleProcessing) "Recover Stale Processing" else "Retry Campaign Safely",
-              fontWeight = FontWeight.Bold
+      if (campaign.status == NotificationCampaignStatus.DELETING) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (isDeleting) {
+            LinearProgressIndicator(
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("admin_notif_delete_progress_${campaign.id}"),
+              color = RoseAlert
             )
+          }
+          Text(
+            text = if (isDeleting) {
+              "Deleting… $deletingProgressCount inbox notification(s) removed"
+            } else {
+              "Delete paused ($deletingProgressCount inbox notification(s) removed) — tap Resume Delete to finish."
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = RoseAlert,
+            fontWeight = FontWeight.SemiBold
+          )
+          campaign.deleteLastError?.takeIf { it.isNotBlank() }?.let { err ->
+            Text(
+              text = "Delete Detail: $err",
+              style = MaterialTheme.typography.labelSmall,
+              color = RoseAlert
+            )
+          }
+        }
+      } else if (campaign.status == NotificationCampaignStatus.PROCESSING) {
+        Text(
+          text = "Delete disabled while PROCESSING (wait or recover stale processing first).",
+          style = MaterialTheme.typography.labelSmall,
+          color = colorScheme.onSurfaceVariant
+        )
+      }
+
+      val isProcessingAny = campaign.status == NotificationCampaignStatus.PROCESSING
+      val isDeletingState = campaign.status == NotificationCampaignStatus.DELETING
+      if (canRetryNow || onDeleteClick != null) {
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          if (canRetryNow && !isDeletingState) {
+            OutlinedButton(
+              onClick = onRetryClick,
+              enabled = !isRetrying && !isDeleting,
+              modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("admin_notif_retry_${campaign.id}"),
+              shape = RoundedCornerShape(8.dp)
+            ) {
+              if (isRetrying) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Retrying...")
+              } else {
+                Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = if (isStaleProcessing) "Recover Stale Processing" else "Retry Campaign Safely",
+                  fontWeight = FontWeight.Bold
+                )
+              }
+            }
+          }
+          if (onDeleteClick != null) {
+            OutlinedButton(
+              onClick = onDeleteClick,
+              enabled = !isProcessingAny && !isRetrying && !isDeleting,
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseAlert),
+              border = BorderStroke(
+                1.dp,
+                if (!isProcessingAny && !isRetrying && !isDeleting) RoseAlert.copy(alpha = 0.7f) else colorScheme.outlineVariant
+              ),
+              modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("admin_notif_delete_${campaign.id}"),
+              shape = RoundedCornerShape(8.dp)
+            ) {
+              if (isDeleting) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = RoseAlert)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Deleting...")
+              } else {
+                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = if (isDeletingState) "Resume Delete" else "Delete",
+                  fontWeight = FontWeight.Bold
+                )
+              }
+            }
           }
         }
       }
@@ -1378,5 +1552,6 @@ private fun campaignStatusColors(status: NotificationCampaignStatus): Pair<Color
     NotificationCampaignStatus.PARTIAL_FAILURE -> AmberAlert.copy(alpha = 0.2f) to AmberAlert
     NotificationCampaignStatus.FAILED -> RoseAlert.copy(alpha = 0.16f) to RoseAlert
     NotificationCampaignStatus.BACKEND_NOT_CONFIGURED -> Color(0xFF6A1B9A).copy(alpha = 0.14f) to Color(0xFF6A1B9A)
+    NotificationCampaignStatus.DELETING -> RoseAlert.copy(alpha = 0.22f) to RoseAlert
   }
 }

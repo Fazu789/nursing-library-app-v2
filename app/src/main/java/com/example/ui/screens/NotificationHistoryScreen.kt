@@ -93,6 +93,12 @@ fun NotificationHistoryScreen(
 
   val isActiveUser = currentUser != null && currentUser!!.isActive
 
+  LaunchedEffect(currentUser?.id, isActiveUser) {
+    if (isActiveUser) {
+      viewModel.refreshPushNotifications()
+    }
+  }
+
   val filteredNotifications = remember(notifications, selectedCategory) {
     if (selectedCategory == null) notifications
     else notifications.filter { it.category == selectedCategory }

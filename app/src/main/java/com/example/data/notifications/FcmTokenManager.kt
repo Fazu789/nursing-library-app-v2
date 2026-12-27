@@ -24,12 +24,27 @@ object FcmTokenManager {
   private const val PREFS_NAME = "nursing_fcm_token_prefs"
   private const val KEY_LAST_TOKEN = "last_fcm_token"
   private const val KEY_LAST_BOUND_UID = "last_bound_uid"
+  private const val KEY_LAST_APP_VERSION = "last_app_version"
+
+  internal interface TokenFirestoreBackend {
+    suspend fun setToken(uid: String, tokenId: String, payload: Map<String, Any>)
+    suspend fun deleteToken(uid: String, tokenId: String)
+  }
 
   @Volatile
   private var prefs: SharedPreferences? = null
 
   @Volatile
   private var appContextRef: Context? = null
+
+  @androidx.annotation.VisibleForTesting
+  internal var tokenBackendOverride: TokenFirestoreBackend? = null
+
+  @androidx.annotation.VisibleForTesting
+  internal var appVersionProvider: () -> String = { BuildConfig.VERSION_NAME.take(40) }
+
+  @androidx.annotation.VisibleForTesting
+  internal var authUidProviderOverride: (() -> String?)? = null
 
   fun init(context: Context) {
     val appCtx = context.applicationContext
@@ -46,13 +61,26 @@ object FcmTokenManager {
 
   fun getLastBoundUid(): String? = prefs?.getString(KEY_LAST_BOUND_UID, null)?.takeIf { it.isNotBlank() }
 
-  private fun saveLocalBinding(token: String, uid: String?) {
+  fun getLastAppVersion(): String? = prefs?.getString(KEY_LAST_APP_VERSION, null)?.takeIf { it.isNotBlank() }
+
+  internal fun clearCachedBinding() {
+    prefs?.edit()?.apply {
+      remove(KEY_LAST_TOKEN)
+      remove(KEY_LAST_BOUND_UID)
+      remove(KEY_LAST_APP_VERSION)
+      apply()
+    }
+  }
+
+  private fun saveLocalBinding(token: String, uid: String?, appVersion: String) {
     prefs?.edit()?.apply {
       putString(KEY_LAST_TOKEN, token)
       if (uid.isNullOrBlank()) {
         remove(KEY_LAST_BOUND_UID)
+        remove(KEY_LAST_APP_VERSION)
       } else {
         putString(KEY_LAST_BOUND_UID, uid)
+        putString(KEY_LAST_APP_VERSION, appVersion)
       }
       apply()
     }
@@ -60,6 +88,7 @@ object FcmTokenManager {
 
   /**
    * Fetches the current FCM token from FirebaseMessaging and registers it for the active authenticated [uid].
+   * Skips writing to Firestore if uid, token, and appVersionName already match the cached binding.
    * Never registers tokens for guest or unauthenticated sessions.
    */
   suspend fun syncCurrentDeviceTokenForUser(uid: String, explicitToken: String? = null): Result<String> {
@@ -68,9 +97,14 @@ object FcmTokenManager {
       return Result.failure(IllegalArgumentException("Authenticated UID is required to register FCM token."))
     }
 
-    val fs = FirebaseConfig.firestore
-      ?: return Result.failure(IllegalStateException("Cloud Firestore is unavailable."))
-    val authUid = FirebaseConfig.auth?.currentUser?.uid
+    val overrideBackend = tokenBackendOverride
+    val fs = if (overrideBackend == null) {
+      FirebaseConfig.firestore
+        ?: return Result.failure(IllegalStateException("Cloud Firestore is unavailable."))
+    } else {
+      null
+    }
+    val authUid = authUidProviderOverride?.invoke() ?: FirebaseConfig.auth?.currentUser?.uid
     if (authUid.isNullOrBlank() || authUid != cleanUid) {
       return Result.failure(SecurityException("Cannot register FCM token when Firebase Auth UID does not match active user."))
     }
@@ -88,25 +122,34 @@ object FcmTokenManager {
       return Result.failure(IllegalStateException("Received invalid FCM token."))
     }
 
-    // If this device was previously bound to another UID, attempt best-effort cleanup first
+    val currentAppVersion = appVersionProvider().trim().take(40)
     val previousUid = getLastBoundUid()
     val previousToken = getCachedToken()
+    val previousAppVersion = getLastAppVersion()
+    val tokenId = computeTokenId(token)
+
+    // Skip Firestore set() when uid, token, and app version are unchanged.
+    if (previousUid == cleanUid && previousToken == token && previousAppVersion == currentAppVersion) {
+      Log.i(TAG, "Skipped FCM token Firestore write (uid, token, and appVersion unchanged).")
+      return Result.success(tokenId)
+    }
+
+    // If the same UID rotated to a new token on this device, remove the superseded token first.
     if (!previousToken.isNullOrBlank() && previousToken != token && previousUid == cleanUid) {
       deleteTokenFromFirestore(cleanUid, previousToken)
     }
 
-    val tokenId = computeTokenId(token)
     val deviceModel = listOfNotNull(
       Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
       Build.MODEL?.trim()?.takeIf { it.isNotEmpty() }
     ).joinToString(" ").take(120).ifBlank { "Android Device" }
 
-    val payload = mapOf(
+    val payload = mapOf<String, Any>(
       "tokenId" to tokenId,
       "token" to token,
       "platform" to "ANDROID",
       "deviceModel" to deviceModel,
-      "appVersionName" to BuildConfig.VERSION_NAME.take(40),
+      "appVersionName" to currentAppVersion,
       "isActive" to true,
       "createdAt" to FieldValue.serverTimestamp(),
       "updatedAt" to FieldValue.serverTimestamp()
@@ -114,14 +157,18 @@ object FcmTokenManager {
 
     return try {
       withTimeout(12_000L) {
-        fs.collection("users")
-          .document(cleanUid)
-          .collection("fcm_tokens")
-          .document(tokenId)
-          .set(payload)
-          .awaitResult()
+        if (overrideBackend != null) {
+          overrideBackend.setToken(cleanUid, tokenId, payload)
+        } else {
+          fs!!.collection("users")
+            .document(cleanUid)
+            .collection("fcm_tokens")
+            .document(tokenId)
+            .set(payload)
+            .awaitResult()
+        }
       }
-      saveLocalBinding(token, cleanUid)
+      saveLocalBinding(token, cleanUid, currentAppVersion)
       Log.i(TAG, "Registered FCM device token ($tokenId) for uid=$cleanUid")
       Result.success(tokenId)
     } catch (e: Exception) {
@@ -133,9 +180,10 @@ object FcmTokenManager {
   /**
    * Unbinds the current device token from [uid] during logout or account switching so the
    * signed-out user's notifications NEVER leak to the next account or guest session.
+   * Always clears the local token binding cache so the next sign-in registers cleanly.
    */
   suspend fun unbindDeviceTokenForUser(uid: String?): Boolean {
-    val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: getLastBoundUid() ?: return false
+    val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: getLastBoundUid()
     val token = getCachedToken() ?: try {
       withTimeout(5_000L) {
         FirebaseMessaging.getInstance().token.awaitResult().trim()
@@ -145,27 +193,35 @@ object FcmTokenManager {
     }
 
     var deleted = false
-    if (!token.isNullOrBlank()) {
+    if (!cleanUid.isNullOrBlank() && !token.isNullOrBlank()) {
       deleted = deleteTokenFromFirestore(cleanUid, token)
     }
-    prefs?.edit()?.remove(KEY_LAST_BOUND_UID)?.apply()
+    clearCachedBinding()
     NotificationChannelManager.cancelAllNotifications(appContextRef)
     return deleted
   }
 
   private suspend fun deleteTokenFromFirestore(uid: String, token: String): Boolean {
-    val fs = FirebaseConfig.firestore ?: return false
-    val authUid = FirebaseConfig.auth?.currentUser?.uid
+    val overrideBackend = tokenBackendOverride
+    val fs = if (overrideBackend == null) FirebaseConfig.firestore ?: return false else null
+    val authUid = authUidProviderOverride?.invoke() ?: FirebaseConfig.auth?.currentUser?.uid
     if (authUid != uid) return false
     val tokenId = computeTokenId(token)
     return try {
       withTimeout(8_000L) {
-        fs.collection("users")
-          .document(uid)
-          .collection("fcm_tokens")
-          .document(tokenId)
-          .delete()
-          .awaitResult()
+        if (overrideBackend != null) {
+          overrideBackend.deleteToken(uid, tokenId)
+        } else {
+          fs!!.collection("users")
+            .document(uid)
+            .collection("fcm_tokens")
+            .document(tokenId)
+            .delete()
+            .awaitResult()
+        }
+      }
+      if (getCachedToken() == token && getLastBoundUid() == uid) {
+        clearCachedBinding()
       }
       Log.i(TAG, "Removed FCM token ($tokenId) for uid=$uid")
       true

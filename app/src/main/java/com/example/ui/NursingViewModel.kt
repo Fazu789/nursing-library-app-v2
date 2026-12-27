@@ -1447,7 +1447,13 @@ open class NursingViewModel(
     val clamped = page.coerceIn(1, total.coerceAtLeast(1))
     _readerPage.value = clamped
     BookDownloadManager.saveLastReadPage(bookId, clamped, total)
-    repository.updateReadingProgress(bookId, clamped, total)
+    repository.updateReadingProgress(bookId, clamped, total, syncToCloud = false)
+  }
+
+  fun persistReaderProgressToCloud(bookId: String, page: Int, total: Int) {
+    val clamped = page.coerceIn(1, total.coerceAtLeast(1))
+    _readerPage.value = clamped
+    repository.updateReadingProgress(bookId, clamped, total, syncToCloud = true)
   }
 
   fun setResearchReaderPage(page: Int, total: Int, paperId: String? = null) {
@@ -2869,6 +2875,13 @@ open class NursingViewModel(
 
   suspend fun retryNotificationCampaignSuspend(campaignId: String): Result<NotificationCampaign> {
     return repository.pushNotifications.retryCampaignSuspend(campaignId)
+  }
+
+  suspend fun deleteNotificationCampaignSuspend(
+    campaignId: String,
+    onProgress: ((deletedInboxCount: Int) -> Unit)? = null
+  ): Result<com.example.data.notifications.PushCampaignDeleteResult.Deleted> {
+    return repository.pushNotifications.deleteCampaignSuspend(campaignId, onProgress = onProgress)
   }
 
   suspend fun retryAutoNotificationIssueSuspend(campaignId: String): Result<NotificationCampaign?> {

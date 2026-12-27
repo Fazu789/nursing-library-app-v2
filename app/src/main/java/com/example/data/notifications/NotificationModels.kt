@@ -111,7 +111,8 @@ enum class NotificationCampaignStatus(val key: String, val label: String) {
   ACCEPTED_BY_FCM("ACCEPTED_BY_FCM", "Accepted by FCM"),
   PARTIAL_FAILURE("PARTIAL_FAILURE", "Partial Failure"),
   FAILED("FAILED", "Failed"),
-  BACKEND_NOT_CONFIGURED("BACKEND_NOT_CONFIGURED", "Awaiting Backend Dispatch");
+  BACKEND_NOT_CONFIGURED("BACKEND_NOT_CONFIGURED", "Awaiting Backend Dispatch"),
+  DELETING("DELETING", "Deleting");
 
   val isRetryable: Boolean
     get() = this == QUEUED ||
@@ -262,7 +263,9 @@ data class NotificationCampaign(
   val processedAtMillis: Long? = null,
   val deliveryOutcome: String? = null,
   val hasMoreRecipients: Boolean = false,
-  val batchCount: Int = 0
+  val batchCount: Int = 0,
+  val deleteDeletedCount: Int = 0,
+  val deleteLastError: String? = null
 ) {
   val isContinuationPending: Boolean
     get() = hasMoreRecipients && status != NotificationCampaignStatus.ACCEPTED_BY_FCM

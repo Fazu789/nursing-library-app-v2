@@ -34,7 +34,7 @@
  */
 
 const DEFAULT_PROJECT_ID = "nursing-library-79f9f";
-const WORKER_REVISION = "v3-phase4b";
+const WORKER_REVISION = "v3-phase4d";
 const PROCESSING_STALE_MS = 90 * 1000;
 const CLOUDFLARE_FREE_SUBREQUEST_LIMIT = 50;
 const DEFAULT_SAFE_SUBREQUEST_LIMIT = 40;
@@ -44,6 +44,8 @@ const DEFAULT_USER_PAGE_SIZE = 50;
 const MAX_USER_PAGE_SIZE = 100;
 const BATCH_GET_CHUNK_SIZE = 100;
 const COMMIT_CHUNK_SIZE = 450;
+const DEFAULT_DELETE_BATCH_SIZE = 200;
+const MAX_DELETE_BATCH_SIZE = 400;
 const MAX_FCM_CONCURRENCY = 2;
 
 const FIREBASE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
@@ -107,6 +109,11 @@ export function createPushNotificationHandler(deps = {}) {
     1,
     4
   );
+  const deleteBatchSize = clampInt(
+    deps.deleteBatchSize ?? DEFAULT_DELETE_BATCH_SIZE,
+    1,
+    MAX_DELETE_BATCH_SIZE
+  );
 
   return {
     async fetch(request, env = {}) {
@@ -121,21 +128,41 @@ export function createPushNotificationHandler(deps = {}) {
             service: "Nursing Library Push Notification Worker",
             revision: WORKER_REVISION,
             project: projectId,
+            database: "(default)",
             configured: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON),
             subrequestBudget: maxSubrequestsPerInvocation,
             freePlanSubrequestCap: CLOUDFLARE_FREE_SUBREQUEST_LIMIT,
             timestamp: new Date(nowMsImpl()).toISOString()
           });
         }
-        return jsonResponse(404, { ok: false, error: "Not Found" });
+        return jsonResponse(404, {
+          ok: false,
+          status: "NOT_FOUND",
+          code: "ENDPOINT_NOT_FOUND",
+          operation: "route_lookup",
+          path: url.pathname,
+          projectId,
+          database: "(default)",
+          error: "Endpoint not found."
+        });
       }
 
-      // 2. Dispatch endpoint must be POST / or POST /dispatch-campaign
+      // 2. Dispatch / Delete endpoints must be POST /, POST /dispatch-campaign, or POST /delete-campaign
       if (request.method !== "POST") {
         return jsonResponse(405, { ok: false, error: "Method Not Allowed" });
       }
-      if (url.pathname !== "/" && url.pathname !== "/dispatch-campaign") {
-        return jsonResponse(404, { ok: false, error: "Not Found" });
+      const isDeleteRoute = url.pathname === "/delete-campaign";
+      if (url.pathname !== "/" && url.pathname !== "/dispatch-campaign" && !isDeleteRoute) {
+        return jsonResponse(404, {
+          ok: false,
+          status: "NOT_FOUND",
+          code: "ENDPOINT_NOT_FOUND",
+          operation: "route_lookup",
+          path: url.pathname,
+          projectId,
+          database: "(default)",
+          error: "Endpoint not found."
+        });
       }
 
       // Per-invocation subrequest tracker covering JWKS, OAuth, Firestore, and FCM calls.
@@ -277,11 +304,30 @@ export function createPushNotificationHandler(deps = {}) {
         return jsonResponse(403, {
           ok: false,
           status: "FORBIDDEN",
-          error: "Only active verified Administrators can dispatch push notification campaigns."
+          error: isDeleteRoute
+            ? "Only active verified Administrators can delete push notification campaigns."
+            : "Only active verified Administrators can dispatch push notification campaigns."
+        });
+      }
+
+      if (isDeleteRoute) {
+        return handleDeleteCampaignRequest({
+          campaignId,
+          projectId,
+          docRootPath,
+          firestoreBase,
+          serviceAccessToken,
+          env,
+          tracker,
+          deleteBatchSize,
+          nowMsImpl
         });
       }
 
       // 8. Fetch authoritative campaign document from /notification_campaigns/{campaignId}
+      const serviceAccountMatchesProject = getServiceAccountProjectMatch(env, projectId);
+      const campaignDocumentPath = `notification_campaigns/${campaignId}`;
+      const campaignFirestorePath = `${docRootPath}/${campaignDocumentPath}`;
       const campaignUrl = `${firestoreBase}/notification_campaigns/${encodeURIComponent(campaignId)}`;
       let campaignRes;
       try {
@@ -292,6 +338,9 @@ export function createPushNotificationHandler(deps = {}) {
       } catch (err) {
         logDiagnostic("error", "campaign_fetch_error", {
           campaignId,
+          documentPath: campaignDocumentPath,
+          projectId,
+          database: "(default)",
           subrequestsUsed: tracker.used,
           subrequestBudget: tracker.limit,
           error: sanitizeError(err?.message)
@@ -300,33 +349,107 @@ export function createPushNotificationHandler(deps = {}) {
           ok: false,
           retryable: true,
           status: "FIRESTORE_ERROR",
+          campaignId,
+          documentPath: campaignDocumentPath,
+          projectId,
+          database: "(default)",
+          collection: "notification_campaigns",
+          operation: "lookup_campaign",
           error: `Network error loading campaign: ${sanitizeError(err?.message)}`
         });
       }
 
       if (campaignRes.status === 404) {
-        logDiagnostic("warn", "campaign_not_found", {
+        const fsErr = await readFirestoreErrorInfo(campaignRes);
+        const msgLower = fsErr.errorMessage.toLowerCase();
+        const isInfraNotFound = !msgLower.includes("/documents/") && (
+          /the database .* does not exist/.test(msgLower) ||
+          /project\s+['"`]?[a-z0-9-]+['"`]?\s+(was\s+)?not found/.test(msgLower)
+        );
+        const code = isInfraNotFound ? "FIRESTORE_RESOURCE_NOT_FOUND" : "CAMPAIGN_NOT_FOUND";
+        logDiagnostic("warn", isInfraNotFound ? "campaign_firestore_resource_not_found" : "campaign_not_found", {
           campaignId,
+          documentPath: campaignDocumentPath,
+          firestorePath: campaignFirestorePath,
           projectId,
+          database: "(default)",
           collection: "notification_campaigns",
+          operation: "lookup_campaign",
+          code,
+          upstreamStatus: 404,
+          firestoreErrorStatus: fsErr.errorStatus,
+          serviceAccountMatchesProject,
+          upstreamMessage: fsErr.errorMessage,
           subrequestsUsed: tracker.used,
           subrequestBudget: tracker.limit
         }, nowMsImpl);
         return jsonResponse(404, {
           ok: false,
           status: "NOT_FOUND",
-          code: "CAMPAIGN_NOT_FOUND",
+          code,
           campaignId,
+          documentPath: campaignDocumentPath,
+          firestorePath: campaignFirestorePath,
           projectId,
+          database: "(default)",
           collection: "notification_campaigns",
-          error: "Notification campaign not found."
+          operation: "lookup_campaign",
+          upstreamStatus: 404,
+          firestoreErrorStatus: fsErr.errorStatus,
+          serviceAccountMatchesProject,
+          error: isInfraNotFound
+            ? `Firestore database or project not found: ${fsErr.errorMessage}`
+            : "Notification campaign not found."
+        });
+      }
+      if (campaignRes.status === 403) {
+        const fsErr = await readFirestoreErrorInfo(campaignRes);
+        logDiagnostic("error", "campaign_fetch_permission_denied", {
+          campaignId,
+          documentPath: campaignDocumentPath,
+          projectId,
+          database: "(default)",
+          collection: "notification_campaigns",
+          operation: "lookup_campaign",
+          upstreamStatus: 403,
+          firestoreErrorStatus: fsErr.errorStatus,
+          serviceAccountMatchesProject,
+          upstreamMessage: fsErr.errorMessage,
+          subrequestsUsed: tracker.used,
+          subrequestBudget: tracker.limit
+        }, nowMsImpl);
+        return jsonResponse(403, {
+          ok: false,
+          retryable: false,
+          status: "FORBIDDEN",
+          code: "FIRESTORE_PERMISSION_DENIED",
+          campaignId,
+          documentPath: campaignDocumentPath,
+          firestorePath: campaignFirestorePath,
+          projectId,
+          database: "(default)",
+          collection: "notification_campaigns",
+          operation: "lookup_campaign",
+          upstreamStatus: 403,
+          firestoreErrorStatus: fsErr.errorStatus,
+          serviceAccountMatchesProject,
+          error: `Firestore denied access loading campaign (HTTP 403, ${fsErr.errorStatus}): ${fsErr.errorMessage}`
         });
       }
       if (!campaignRes.ok) {
+        const fsErr = await readFirestoreErrorInfo(campaignRes);
         return jsonResponse(503, {
           ok: false,
           retryable: isRetryableHttpStatus(campaignRes.status),
           status: "FIRESTORE_ERROR",
+          campaignId,
+          documentPath: campaignDocumentPath,
+          projectId,
+          database: "(default)",
+          collection: "notification_campaigns",
+          operation: "lookup_campaign",
+          upstreamStatus: campaignRes.status,
+          firestoreErrorStatus: fsErr.errorStatus,
           error: `Failed loading campaign (HTTP ${campaignRes.status}).`
         });
       }
@@ -381,6 +504,16 @@ export function createPushNotificationHandler(deps = {}) {
         });
       }
 
+      if (campaign.status === "DELETING") {
+        return jsonResponse(409, {
+          ok: false,
+          status: "DELETING",
+          code: "CAMPAIGN_DELETING",
+          campaignId,
+          error: "Campaign is being deleted and cannot be dispatched."
+        });
+      }
+
       const isStaleProcessingRecovery = campaign.status === "PROCESSING" && (nowMs - campaign.updatedAtMs) >= PROCESSING_STALE_MS;
       if (!RETRYABLE_CAMPAIGN_STATUSES.has(campaign.status) && !isStaleProcessingRecovery) {
         return jsonResponse(409, {
@@ -411,7 +544,7 @@ export function createPushNotificationHandler(deps = {}) {
       ].map((f) => `updateMask.fieldPaths=${f}`).join("&");
       const lockUrl = campaignDoc.updateTime
         ? `${campaignUrl}?${lockMask}&currentDocument.updateTime=${encodeURIComponent(campaignDoc.updateTime)}`
-        : `${campaignUrl}?${lockMask}`;
+        : `${campaignUrl}?${lockMask}&currentDocument.exists=true`;
 
       let lockRes;
       try {
@@ -440,6 +573,18 @@ export function createPushNotificationHandler(deps = {}) {
         });
       }
 
+      if (lockRes.status === 404) {
+        return jsonResponse(404, {
+          ok: false,
+          status: "NOT_FOUND",
+          code: "CAMPAIGN_NOT_FOUND",
+          campaignId,
+          projectId,
+          database: "(default)",
+          documentPath: campaignDocumentPath,
+          error: "Notification campaign was deleted before dispatch could start."
+        });
+      }
       if (lockRes.status === 409 || lockRes.status === 412) {
         logDiagnostic("info", "campaign_lock_contention_deduplicated", {
           campaignId,
@@ -512,10 +657,17 @@ export function createPushNotificationHandler(deps = {}) {
       let passInboxPresentCount = 0;
       let passObservedAcceptedTokens = 0;
       let tokenLookupFailedCount = 0;
+      let inboxWriteFailedCount = 0;
+      let inboxUpdateFailedCount = 0;
+      let inboxWriteError = "";
       let firstError = "";
       let pausedDueToBudget = false;
       let resumePageToken = "";
       let resumeLastUid = "";
+
+      const recipientUidSet = new Set();
+      const inboxWrittenUidSet = new Set();
+      const fcmTargetUidSet = new Set();
 
       const seenRawTokens = new Set();
       const pendingInboxUpdates = [];
@@ -526,6 +678,8 @@ export function createPushNotificationHandler(deps = {}) {
       const persistFinalOrErrorResponse = async ({
         targetStatus,
         deliveryOutcome,
+        fcmDeliveryStatus = "PENDING",
+        inboxPersistenceStatus = "NONE",
         hasMoreRecipients,
         continuationPageToken,
         continuationLastUid,
@@ -537,6 +691,11 @@ export function createPushNotificationHandler(deps = {}) {
         errorField,
         phase
       }) => {
+        const recipientDiagnostics = await buildRecipientUidDiagnostics({
+          recipientUidSet,
+          inboxWrittenUidSet,
+          fcmTargetUidSet
+        });
         const completedIso = new Date(nowMsImpl()).toISOString();
         const patchResult = await updateCampaignState({
           fetchImpl: tracker.fetch,
@@ -546,8 +705,12 @@ export function createPushNotificationHandler(deps = {}) {
           serviceAccessToken,
           status: targetStatus,
           deliveryOutcome,
+          fcmDeliveryStatus,
+          inboxPersistenceStatus,
           targetUserCount,
           inboxWrittenCount,
+          inboxWriteFailedCount,
+          inboxUpdateFailedCount,
           fcmAcceptedCount,
           fcmFailedCount,
           fcmPermanentFailedCount,
@@ -558,6 +721,11 @@ export function createPushNotificationHandler(deps = {}) {
           hasMoreRecipients,
           continuationPageToken,
           continuationLastUid,
+          recipientUidHashes: recipientDiagnostics.recipientUidHashes,
+          inboxWrittenUidHashes: recipientDiagnostics.inboxWrittenUidHashes,
+          fcmTargetUidHashes: recipientDiagnostics.fcmTargetUidHashes,
+          recipientDiagTruncated: recipientDiagnostics.recipientDiagTruncated,
+          uidSetsAligned: recipientDiagnostics.uidSetsAligned,
           lastError: lastErrorValue,
           nowIso: completedIso,
           nowMsImpl,
@@ -566,12 +734,29 @@ export function createPushNotificationHandler(deps = {}) {
         });
 
         if (!patchResult.ok) {
+          if (patchResult.deleted) {
+            return jsonResponse(409, {
+              ok: false,
+              completed: false,
+              hasMore: false,
+              deleted: true,
+              retryable: false,
+              campaignId,
+              status: "NOT_FOUND",
+              code: "CAMPAIGN_NOT_FOUND",
+              subrequestsUsed: tracker.used,
+              subrequestBudget: tracker.limit,
+              error: patchResult.error || "Campaign was deleted during dispatch; status was not recreated."
+            });
+          }
           const failureHttpStatus = patchResult.retryable ? 503 : 502;
           logDiagnostic("error", "campaign_finalization_failed", {
             campaignId,
             phase,
             attemptedStatus: targetStatus,
             deliveryOutcome,
+            fcmDeliveryStatus,
+            inboxPersistenceStatus,
             firestoreHttpStatus: patchResult.httpStatus,
             responseHttpStatus: failureHttpStatus,
             retryable: patchResult.retryable,
@@ -580,8 +765,11 @@ export function createPushNotificationHandler(deps = {}) {
             batchCount: nextBatchCount,
             targetUserCount,
             inboxWrittenCount,
+            inboxWriteFailedCount,
+            inboxUpdateFailedCount,
             fcmAcceptedCount,
             fcmFailedCount,
+            uidSetsAligned: recipientDiagnostics.uidSetsAligned,
             subrequestsUsed: tracker.used,
             subrequestBudget: tracker.limit,
             error: patchResult.error
@@ -597,13 +785,18 @@ export function createPushNotificationHandler(deps = {}) {
             status: "PROCESSING",
             attemptedStatus: targetStatus,
             deliveryOutcome: "FINALIZATION_FAILED",
+            fcmDeliveryStatus,
+            inboxPersistenceStatus,
             targetUserCount,
             inboxWrittenCount,
+            inboxWriteFailedCount,
+            inboxUpdateFailedCount,
             fcmAcceptedCount,
             fcmFailedCount,
             invalidTokensCleanedCount,
             attemptCount: nextAttemptCount,
             batchCount: nextBatchCount,
+            uidSetsAligned: recipientDiagnostics.uidSetsAligned,
             subrequestsUsed: tracker.used,
             subrequestBudget: tracker.limit,
             error: patchResult.error
@@ -618,15 +811,23 @@ export function createPushNotificationHandler(deps = {}) {
             phase,
             status: targetStatus,
             deliveryOutcome,
+            fcmDeliveryStatus,
+            inboxPersistenceStatus,
             hasMore: Boolean(hasMoreRecipients),
             attemptCount: nextAttemptCount,
             batchCount: nextBatchCount,
             targetUserCount,
             inboxWrittenCount,
+            inboxWriteFailedCount,
+            inboxUpdateFailedCount,
             fcmAcceptedCount,
             fcmFailedCount,
             invalidTokensCleanedCount,
             tokenLookupFailedCount,
+            recipientUidHashCount: recipientDiagnostics.recipientUidHashes.length,
+            inboxWrittenUidHashCount: recipientDiagnostics.inboxWrittenUidHashes.length,
+            fcmTargetUidHashCount: recipientDiagnostics.fcmTargetUidHashes.length,
+            uidSetsAligned: recipientDiagnostics.uidSetsAligned,
             hasActionUrl: Boolean(normalizeActionUrl(campaign.actionUrl)),
             subrequestsUsed: tracker.used,
             subrequestBudget: tracker.limit,
@@ -642,8 +843,12 @@ export function createPushNotificationHandler(deps = {}) {
           campaignId,
           status: targetStatus,
           deliveryOutcome,
+          fcmDeliveryStatus,
+          inboxPersistenceStatus,
           targetUserCount,
           inboxWrittenCount,
+          inboxWriteFailedCount,
+          inboxUpdateFailedCount,
           fcmAcceptedCount,
           fcmFailedCount,
           fcmPermanentFailedCount,
@@ -651,6 +856,12 @@ export function createPushNotificationHandler(deps = {}) {
           invalidTokensCleanedCount,
           attemptCount: nextAttemptCount,
           batchCount: nextBatchCount,
+          recipientUidHashes: recipientDiagnostics.recipientUidHashes,
+          inboxWrittenUidHashes: recipientDiagnostics.inboxWrittenUidHashes,
+          fcmTargetUidHashes: recipientDiagnostics.fcmTargetUidHashes,
+          recipientDiagTruncated: recipientDiagnostics.recipientDiagTruncated,
+          uidSetsAligned: recipientDiagnostics.uidSetsAligned,
+          lastError: lastErrorValue || "",
           subrequestsUsed: tracker.used,
           subrequestBudget: tracker.limit
         };
@@ -712,6 +923,9 @@ export function createPushNotificationHandler(deps = {}) {
 
             if (eligibleUsers.length > 0) {
               passEligibleCount += eligibleUsers.length;
+              for (const user of eligibleUsers) {
+                recipientUidSet.add(user.uid);
+              }
 
               // Batch-check existing inbox docs & persisted push state via :batchGet (1 subrequest per 100 users)
               const inboxStateByUid = await batchGetExistingInboxDocs({
@@ -744,14 +958,17 @@ export function createPushNotificationHandler(deps = {}) {
                 });
                 inboxWrittenCount += createResult.createdCount;
                 targetUserCount += createResult.createdCount;
-                if (createResult.firstError && !firstError) {
-                  firstError = createResult.firstError;
+                inboxWriteFailedCount += createResult.failedCount;
+                if (createResult.firstError) {
+                  if (!inboxWriteError) inboxWriteError = createResult.firstError;
+                  if (!firstError) firstError = createResult.firstError;
                 }
               }
 
               for (const user of eligibleUsers) {
                 if (inboxStateByUid.get(user.uid)?.exists) {
                   passInboxPresentCount += 1;
+                  inboxWrittenUidSet.add(user.uid);
                 }
               }
 
@@ -883,13 +1100,16 @@ export function createPushNotificationHandler(deps = {}) {
                   const chunk = remainingTokens.slice(idx, idx + chunkSize);
                   idx += chunkSize;
 
+                  const selectedUid = user.uid;
+                  fcmTargetUidSet.add(selectedUid);
+
                   const chunkResults = await Promise.all(
                     chunk.map(async (tokenRec) => {
                       const fcmResult = await sendFcmV1Notification({
                         fcmSendUrl,
                         serviceAccessToken,
                         token: tokenRec.token,
-                        uid: user.uid,
+                        uid: selectedUid,
                         campaign,
                         channelId,
                         fetchImpl: tracker.fetch
@@ -977,8 +1197,12 @@ export function createPushNotificationHandler(deps = {}) {
                     nowMsImpl
                   });
                   invalidTokensCleanedCount += flushRes.tokensDeletedCount;
-                  if (flushRes.firstError && !firstError) {
-                    firstError = flushRes.firstError;
+                  inboxUpdateFailedCount += flushRes.inboxUpdateFailedCount;
+                  if (flushRes.firstError) {
+                    if (flushRes.inboxUpdateFailedCount > 0 && !inboxWriteError) {
+                      inboxWriteError = flushRes.firstError;
+                    }
+                    if (!firstError) firstError = flushRes.firstError;
                   }
                 }
               }
@@ -1006,8 +1230,12 @@ export function createPushNotificationHandler(deps = {}) {
               nowMsImpl
             });
             invalidTokensCleanedCount += flushRes.tokensDeletedCount;
-            if (flushRes.firstError && !firstError) {
-              firstError = flushRes.firstError;
+            inboxUpdateFailedCount += flushRes.inboxUpdateFailedCount;
+            if (flushRes.firstError) {
+              if (flushRes.inboxUpdateFailedCount > 0 && !inboxWriteError) {
+                inboxWriteError = flushRes.firstError;
+              }
+              if (!firstError) firstError = flushRes.firstError;
             }
           }
 
@@ -1032,27 +1260,54 @@ export function createPushNotificationHandler(deps = {}) {
             nowMsImpl
           });
           invalidTokensCleanedCount += flushRes.tokensDeletedCount;
-          if (flushRes.firstError && !firstError) {
-            firstError = flushRes.firstError;
+          inboxUpdateFailedCount += flushRes.inboxUpdateFailedCount;
+          if (flushRes.firstError) {
+            if (flushRes.inboxUpdateFailedCount > 0 && !inboxWriteError) {
+              inboxWriteError = flushRes.firstError;
+            }
+            if (!firstError) firstError = flushRes.firstError;
           }
         }
 
-        // If a complete pass ran from page 1 to end, self-heal counts against observed eligible users & prior checkpoints
+        // If a complete pass ran from page 1 to end, self-heal counts against observed eligible users & verified inbox docs
         if (!isResumingContinuation && !pausedDueToBudget) {
           targetUserCount = Math.max(targetUserCount, passEligibleCount);
           inboxWrittenCount = Math.max(inboxWrittenCount, passInboxPresentCount);
           fcmAcceptedCount = Math.max(fcmAcceptedCount, passObservedAcceptedTokens);
         }
 
+        // Separate FCM delivery status from inbox persistence status
+        const hasInboxFailure = inboxWriteFailedCount > 0 || inboxUpdateFailedCount > 0;
+        const inboxPersistenceStatus = hasInboxFailure
+          ? (inboxWrittenCount > 0 ? "PARTIAL" : "FAILED")
+          : (inboxWrittenCount > 0 ? "CONFIRMED" : "NONE");
+
+        let fcmDeliveryStatus;
+        if (pausedDueToBudget) {
+          fcmDeliveryStatus = "PENDING";
+        } else if (targetUserCount === 0 && passEligibleCount === 0) {
+          fcmDeliveryStatus = "NO_ELIGIBLE_RECIPIENTS";
+        } else if (fcmAcceptedCount > 0 && fcmFailedCount === 0 && tokenLookupFailedCount === 0) {
+          fcmDeliveryStatus = "ACCEPTED_BY_FCM";
+        } else if (tokenLookupFailedCount > 0 && fcmAcceptedCount === 0 && fcmFailedCount === 0) {
+          fcmDeliveryStatus = "TOKEN_LOOKUP_FAILED";
+        } else if (fcmAcceptedCount === 0 && fcmFailedCount === 0) {
+          fcmDeliveryStatus = "NO_ACTIVE_TOKENS";
+        } else if (fcmAcceptedCount > 0) {
+          fcmDeliveryStatus = "PARTIAL_FAILURE";
+        } else {
+          fcmDeliveryStatus = "FCM_ALL_FAILED";
+        }
+
         // 11. Compute honest final status (NEVER claims physical device "DELIVERED",
-        //     and NEVER marks "ACCEPTED_BY_FCM" unless fcmAcceptedCount > 0)
+        //     NEVER marks "ACCEPTED_BY_FCM" unless fcmAcceptedCount > 0 AND inbox persistence succeeded)
         let finalStatus;
         let deliveryOutcome;
         let summaryMessage;
         let nextCursor = null;
 
         if (pausedDueToBudget) {
-          finalStatus = (fcmFailedCount > 0 || tokenLookupFailedCount > 0) ? "PARTIAL_FAILURE" : "QUEUED";
+          finalStatus = (fcmFailedCount > 0 || tokenLookupFailedCount > 0 || hasInboxFailure) ? "PARTIAL_FAILURE" : "QUEUED";
           deliveryOutcome = "BATCH_CONTINUATION_REQUIRED";
           nextCursor = {
             pageToken: resumePageToken,
@@ -1060,8 +1315,15 @@ export function createPushNotificationHandler(deps = {}) {
           };
           summaryMessage =
             `Processed batch #${nextBatchCount} safely within Free Plan subrequest budget ` +
-            `(${fcmAcceptedCount} FCM accepted, ${fcmFailedCount} failed, ${inboxWrittenCount} inbox saved). ` +
+            `(${fcmAcceptedCount} FCM accepted, ${fcmFailedCount} failed, ${inboxWrittenCount} inbox saved` +
+            `${hasInboxFailure ? `, ${inboxWriteFailedCount} write failed, ${inboxUpdateFailedCount} checkpoint failed` : ""}). ` +
             "More recipients remain; dispatch continuation to complete.";
+        } else if (hasInboxFailure) {
+          const failureOutcome = inboxWriteFailedCount > 0 ? "INBOX_WRITE_FAILED" : "INBOX_CHECKPOINT_FAILED";
+          finalStatus = (fcmAcceptedCount > 0 || inboxWrittenCount > 0) ? "PARTIAL_FAILURE" : "FAILED";
+          deliveryOutcome = failureOutcome;
+          summaryMessage = inboxWriteError || firstError ||
+            `Inbox persistence failed (confirmed=${inboxWrittenCount}, writeFailed=${inboxWriteFailedCount}, checkpointFailed=${inboxUpdateFailedCount}, fcmStatus=${fcmDeliveryStatus}).`;
         } else if (targetUserCount === 0) {
           finalStatus = "FAILED";
           deliveryOutcome = "NO_ELIGIBLE_RECIPIENTS";
@@ -1095,6 +1357,8 @@ export function createPushNotificationHandler(deps = {}) {
         return await persistFinalOrErrorResponse({
           targetStatus: finalStatus,
           deliveryOutcome,
+          fcmDeliveryStatus,
+          inboxPersistenceStatus,
           hasMoreRecipients: pausedDueToBudget,
           continuationPageToken: pausedDueToBudget ? resumePageToken : "",
           continuationLastUid: pausedDueToBudget ? resumeLastUid : "",
@@ -1103,8 +1367,8 @@ export function createPushNotificationHandler(deps = {}) {
               ? ""
               : finalStatus === "QUEUED" && pausedDueToBudget
                 ? (firstError ? sanitizeError(firstError) : "")
-                : sanitizeError(firstError || summaryMessage),
-          responseOk: pausedDueToBudget ? true : finalStatus !== "FAILED",
+                : sanitizeError(inboxWriteError || firstError || summaryMessage),
+          responseOk: pausedDueToBudget ? !hasInboxFailure : finalStatus !== "FAILED",
           completed: !pausedDueToBudget,
           nextCursor,
           summaryMessage,
@@ -1144,6 +1408,7 @@ export function createPushNotificationHandler(deps = {}) {
               nowMsImpl
             });
             invalidTokensCleanedCount += flushRes.tokensDeletedCount;
+            inboxUpdateFailedCount += flushRes.inboxUpdateFailedCount;
           } catch (flushErr) {
             logDiagnostic("warn", "campaign_error_recovery_flush_failed", {
               campaignId,
@@ -1155,10 +1420,16 @@ export function createPushNotificationHandler(deps = {}) {
         const errorStatus = fcmAcceptedCount > 0 ? "PARTIAL_FAILURE" : "FAILED";
         const persistedCursorUid = resumeLastUid || lastSafeCursorUid || "";
         const hasMoreOnError = Boolean(currentPageToken || persistedCursorUid);
+        const errorInboxPersistence = (inboxWriteFailedCount > 0 || inboxUpdateFailedCount > 0)
+          ? (inboxWrittenCount > 0 ? "PARTIAL" : "FAILED")
+          : (inboxWrittenCount > 0 ? "CONFIRMED" : "NONE");
+        const errorFcmStatus = fcmAcceptedCount > 0 ? "PARTIAL_FAILURE" : "PENDING";
 
         return await persistFinalOrErrorResponse({
           targetStatus: errorStatus,
           deliveryOutcome: errorStatus,
+          fcmDeliveryStatus: errorFcmStatus,
+          inboxPersistenceStatus: errorInboxPersistence,
           hasMoreRecipients: hasMoreOnError,
           continuationPageToken: currentPageToken || "",
           continuationLastUid: persistedCursorUid,
@@ -1474,6 +1745,51 @@ function buildInboxFields(campaign, nowIso) {
   return fields;
 }
 
+async function verifyCommitWriteResults(res, expectedCount, operationLabel) {
+  let json;
+  try {
+    json = await res.json();
+  } catch {
+    return {
+      confirmedIndices: [],
+      failedIndices: Array.from({ length: expectedCount }, (_, idx) => idx),
+      error: `${operationLabel} returned HTTP ${res.status} with invalid or empty JSON body.`
+    };
+  }
+
+  const writeResults = json?.writeResults;
+  if (!Array.isArray(writeResults)) {
+    return {
+      confirmedIndices: [],
+      failedIndices: Array.from({ length: expectedCount }, (_, idx) => idx),
+      error: `${operationLabel} returned HTTP ${res.status} without Firestore writeResults array.`
+    };
+  }
+
+  const confirmedIndices = [];
+  const failedIndices = [];
+  for (let i = 0; i < expectedCount; i++) {
+    const entry = writeResults[i];
+    const hasUpdateTime = Boolean(
+      entry &&
+      typeof entry === "object" &&
+      typeof entry.updateTime === "string" &&
+      entry.updateTime.trim().length > 0
+    );
+    if (hasUpdateTime) {
+      confirmedIndices.push(i);
+    } else {
+      failedIndices.push(i);
+    }
+  }
+
+  const error = failedIndices.length > 0
+    ? `${operationLabel} write verification failed (${confirmedIndices.length}/${expectedCount} confirmed with updateTime; HTTP ${res.status}).`
+    : "";
+
+  return { confirmedIndices, failedIndices, error };
+}
+
 async function commitMissingInboxDocs({
   firestoreBase,
   docRootPath,
@@ -1486,17 +1802,19 @@ async function commitMissingInboxDocs({
   canSpend = () => true
 }) {
   let createdCount = 0;
+  let failedCount = 0;
   let firstError = "";
 
   for (let i = 0; i < uids.length; i += COMMIT_CHUNK_SIZE) {
+    const chunk = uids.slice(i, i + COMMIT_CHUNK_SIZE);
     if (!canSpend(1)) {
+      failedCount += chunk.length;
       if (!firstError) {
         firstError = "Subrequest budget reserved for finalization before creating remaining inbox docs.";
       }
       break;
     }
 
-    const chunk = uids.slice(i, i + COMMIT_CHUNK_SIZE);
     const writes = chunk.map((uid) => ({
       update: {
         name: `${docRootPath}/users/${uid}/notifications/${campaign.id}`,
@@ -1505,26 +1823,41 @@ async function commitMissingInboxDocs({
       currentDocument: { exists: false }
     }));
 
-    const res = await fetchImpl(`${firestoreBase}:commit`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${serviceAccessToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ writes })
-    });
+    let res;
+    try {
+      res = await fetchImpl(`${firestoreBase}:commit`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serviceAccessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ writes })
+      });
+    } catch (err) {
+      failedCount += chunk.length;
+      if (!firstError) {
+        firstError = `Network error batch writing inbox notifications: ${sanitizeError(err?.message)}`;
+      }
+      continue;
+    }
 
     if (res.ok) {
-      createdCount += chunk.length;
-      for (const uid of chunk) {
-        inboxStateByUid.set(uid, {
+      const verification = await verifyCommitWriteResults(res, chunk.length, "Inbox batch create");
+      createdCount += verification.confirmedIndices.length;
+      failedCount += verification.failedIndices.length;
+      for (const idx of verification.confirmedIndices) {
+        inboxStateByUid.set(chunk[idx], {
           exists: true,
           pushDispatchStatus: "PENDING",
           sentTokenIds: []
         });
       }
+      if (verification.error && !firstError) {
+        firstError = verification.error;
+      }
     } else if (res.status === 409 || res.status === 412) {
       if (!canSpend(2)) {
+        failedCount += chunk.length;
         if (!firstError) {
           firstError = "Inbox precondition race deferred to protect campaign finalization budget.";
         }
@@ -1553,33 +1886,60 @@ async function commitMissingInboxDocs({
           },
           currentDocument: { exists: false }
         }));
-        const retryRes = await fetchImpl(`${firestoreBase}:commit`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${serviceAccessToken}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({ writes: retryWrites })
-        });
-        if (retryRes.ok) {
-          createdCount += stillMissing.length;
-          for (const uid of stillMissing) {
-            inboxStateByUid.set(uid, {
-              exists: true,
-              pushDispatchStatus: "PENDING",
-              sentTokenIds: []
-            });
+        try {
+          const retryRes = await fetchImpl(`${firestoreBase}:commit`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${serviceAccessToken}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ writes: retryWrites })
+          });
+          if (retryRes.ok) {
+            const verification = await verifyCommitWriteResults(
+              retryRes,
+              stillMissing.length,
+              "Inbox batch create retry"
+            );
+            createdCount += verification.confirmedIndices.length;
+            failedCount += verification.failedIndices.length;
+            for (const idx of verification.confirmedIndices) {
+              inboxStateByUid.set(stillMissing[idx], {
+                exists: true,
+                pushDispatchStatus: "PENDING",
+                sentTokenIds: []
+              });
+            }
+            if (verification.error && !firstError) {
+              firstError = verification.error;
+            }
+          } else {
+            failedCount += stillMissing.length;
+            if (!firstError) {
+              firstError = `Inbox batch create precondition race (HTTP ${retryRes.status}).`;
+            }
           }
-        } else if (!firstError) {
-          firstError = `Inbox batch create precondition race (HTTP ${retryRes.status}).`;
+        } catch (err) {
+          failedCount += stillMissing.length;
+          if (!firstError) {
+            firstError = `Network error retrying inbox batch create: ${sanitizeError(err?.message)}`;
+          }
+        }
+      } else if (stillMissing.length > 0) {
+        failedCount += stillMissing.length;
+        if (!firstError) {
+          firstError = "Subrequest budget exhausted before retrying missing inbox docs.";
         }
       }
-    } else if (!firstError) {
-      firstError = `Failed batch writing inbox notifications (HTTP ${res.status}).`;
+    } else {
+      failedCount += chunk.length;
+      if (!firstError) {
+        firstError = `Failed batch writing inbox notifications (HTTP ${res.status}).`;
+      }
     }
   }
 
-  return { createdCount, firstError };
+  return { createdCount, failedCount, firstError };
 }
 
 async function flushPostPushUpdates({
@@ -1596,6 +1956,7 @@ async function flushPostPushUpdates({
 }) {
   let tokensDeletedCount = 0;
   let inboxFlushedCount = 0;
+  let inboxUpdateFailedCount = 0;
   let firstError = "";
 
   // Deduplicate pending inbox updates by UID keeping latest status/tokens (always flush BEFORE token deletes)
@@ -1611,6 +1972,7 @@ async function flushPostPushUpdates({
       const chunk = updates.slice(i, i + COMMIT_CHUNK_SIZE);
       if (!canSpend(1)) {
         const msg = "Skipped inbox checkpoint flush chunk to preserve final campaign status update budget.";
+        inboxUpdateFailedCount += updates.length - i;
         if (!firstError) firstError = msg;
         logDiagnostic("warn", "campaign_flush_warning", {
           campaignId,
@@ -1650,9 +2012,28 @@ async function flushPostPushUpdates({
           body: JSON.stringify({ writes })
         });
         if (res.ok) {
-          inboxFlushedCount += chunk.length;
+          const verification = await verifyCommitWriteResults(
+            res,
+            chunk.length,
+            "Inbox post-push checkpoint"
+          );
+          inboxFlushedCount += verification.confirmedIndices.length;
+          inboxUpdateFailedCount += verification.failedIndices.length;
+          if (verification.error) {
+            if (!firstError) firstError = verification.error;
+            logDiagnostic("warn", "campaign_flush_warning", {
+              campaignId,
+              flushType: "inbox_checkpoint",
+              httpStatus: res.status,
+              chunkSize: chunk.length,
+              confirmedCount: verification.confirmedIndices.length,
+              failedCount: verification.failedIndices.length,
+              error: verification.error
+            }, nowMsImpl);
+          }
         } else {
           const msg = `Failed persisting inbox push status checkpoint (HTTP ${res.status}).`;
+          inboxUpdateFailedCount += chunk.length;
           if (!firstError) firstError = msg;
           logDiagnostic("warn", "campaign_flush_warning", {
             campaignId,
@@ -1664,6 +2045,7 @@ async function flushPostPushUpdates({
         }
       } catch (err) {
         const msg = `Network error persisting inbox checkpoint: ${sanitizeError(err?.message)}`;
+        inboxUpdateFailedCount += chunk.length;
         if (!firstError) firstError = msg;
         logDiagnostic("warn", "campaign_flush_warning", {
           campaignId,
@@ -1737,7 +2119,7 @@ async function flushPostPushUpdates({
     }
   }
 
-  return { tokensDeletedCount, inboxFlushedCount, firstError };
+  return { tokensDeletedCount, inboxFlushedCount, inboxUpdateFailedCount, firstError };
 }
 
 async function listActiveUserFcmTokens(firestoreBase, uid, serviceAccessToken, fetchImpl) {
@@ -1793,8 +2175,12 @@ async function updateCampaignState({
   serviceAccessToken,
   status,
   deliveryOutcome,
+  fcmDeliveryStatus = "PENDING",
+  inboxPersistenceStatus = "NONE",
   targetUserCount,
   inboxWrittenCount,
+  inboxWriteFailedCount = 0,
+  inboxUpdateFailedCount = 0,
   fcmAcceptedCount,
   fcmFailedCount,
   fcmPermanentFailedCount = 0,
@@ -1805,6 +2191,11 @@ async function updateCampaignState({
   hasMoreRecipients,
   continuationPageToken,
   continuationLastUid,
+  recipientUidHashes = [],
+  inboxWrittenUidHashes = [],
+  fcmTargetUidHashes = [],
+  recipientDiagTruncated = false,
+  uidSetsAligned = true,
   lastError,
   nowIso,
   nowMsImpl = Date.now,
@@ -1814,8 +2205,12 @@ async function updateCampaignState({
   const maskFields = [
     "status",
     "deliveryOutcome",
+    "fcmDeliveryStatus",
+    "inboxPersistenceStatus",
     "targetUserCount",
     "inboxWrittenCount",
+    "inboxWriteFailedCount",
+    "inboxUpdateFailedCount",
     "fcmAcceptedCount",
     "fcmFailedCount",
     "fcmPermanentFailedCount",
@@ -1826,6 +2221,11 @@ async function updateCampaignState({
     "hasMoreRecipients",
     "continuationPageToken",
     "continuationLastUid",
+    "recipientUidHashes",
+    "inboxWrittenUidHashes",
+    "fcmTargetUidHashes",
+    "recipientDiagTruncated",
+    "uidSetsAligned",
     "lastError",
     "updatedAt",
     "processedAt"
@@ -1836,8 +2236,12 @@ async function updateCampaignState({
     fields: {
       status: { stringValue: status },
       deliveryOutcome: { stringValue: deliveryOutcome || status },
+      fcmDeliveryStatus: { stringValue: fcmDeliveryStatus },
+      inboxPersistenceStatus: { stringValue: inboxPersistenceStatus },
       targetUserCount: { integerValue: String(targetUserCount) },
       inboxWrittenCount: { integerValue: String(inboxWrittenCount) },
+      inboxWriteFailedCount: { integerValue: String(inboxWriteFailedCount) },
+      inboxUpdateFailedCount: { integerValue: String(inboxUpdateFailedCount) },
       fcmAcceptedCount: { integerValue: String(fcmAcceptedCount) },
       fcmFailedCount: { integerValue: String(fcmFailedCount) },
       fcmPermanentFailedCount: { integerValue: String(fcmPermanentFailedCount) },
@@ -1848,13 +2252,18 @@ async function updateCampaignState({
       hasMoreRecipients: { booleanValue: Boolean(hasMoreRecipients) },
       continuationPageToken: { stringValue: continuationPageToken || "" },
       continuationLastUid: { stringValue: continuationLastUid || "" },
+      recipientUidHashes: { arrayValue: { values: recipientUidHashes.map((h) => ({ stringValue: h })) } },
+      inboxWrittenUidHashes: { arrayValue: { values: inboxWrittenUidHashes.map((h) => ({ stringValue: h })) } },
+      fcmTargetUidHashes: { arrayValue: { values: fcmTargetUidHashes.map((h) => ({ stringValue: h })) } },
+      recipientDiagTruncated: { booleanValue: Boolean(recipientDiagTruncated) },
+      uidSetsAligned: { booleanValue: Boolean(uidSetsAligned) },
       lastError: { stringValue: lastError || "" },
       updatedAt: { timestampValue: nowIso },
       processedAt: { timestampValue: nowIso }
     }
   };
 
-  const requestUrl = `${campaignUrl}?${maskParams}`;
+  const requestUrl = `${campaignUrl}?${maskParams}&currentDocument.exists=true`;
   const requestBody = JSON.stringify(payload);
   let attempts = 0;
   let lastHttpStatus = 0;
@@ -1884,7 +2293,8 @@ async function updateCampaignState({
       }
 
       lastHttpStatus = res?.status || 0;
-      lastRetryable = lastHttpStatus === 0 || isRetryableHttpStatus(lastHttpStatus);
+      const isMissingPrecondition = lastHttpStatus === 404 || lastHttpStatus === 412;
+      lastRetryable = isMissingPrecondition ? false : (lastHttpStatus === 0 || isRetryableHttpStatus(lastHttpStatus));
       let bodySnippet = "";
       try {
         const rawText = (await res.text()).trim();
@@ -1895,8 +2305,20 @@ async function updateCampaignState({
         // Ignore body read failures on error responses
       }
       lastErrMsg = sanitizeError(
-        `Failed persisting final campaign status ${status} (Firestore HTTP ${lastHttpStatus || "UNKNOWN"})${bodySnippet ? `: ${bodySnippet}` : ""}`
+        isMissingPrecondition
+          ? `Campaign no longer exists during finalization (Firestore HTTP ${lastHttpStatus}); refusing to recreate.`
+          : `Failed persisting final campaign status ${status} (Firestore HTTP ${lastHttpStatus || "UNKNOWN"})${bodySnippet ? `: ${bodySnippet}` : ""}`
       );
+      if (isMissingPrecondition) {
+        return {
+          ok: false,
+          deleted: true,
+          httpStatus: lastHttpStatus,
+          retryable: false,
+          attempts,
+          error: lastErrMsg
+        };
+      }
     } catch (err) {
       lastHttpStatus = 0;
       lastRetryable = true;
@@ -1924,6 +2346,7 @@ async function updateCampaignState({
 
   return {
     ok: false,
+    deleted: false,
     httpStatus: lastHttpStatus,
     retryable: lastRetryable,
     attempts,
@@ -2130,8 +2553,624 @@ function parseCampaignDoc(doc, campaignId) {
     hasMoreRecipients: getBoolField(doc, "hasMoreRecipients", false),
     continuationPageToken: getStringField(doc, "continuationPageToken") || "",
     continuationLastUid: getStringField(doc, "continuationLastUid") || "",
+    deleteDeletedCount: getIntField(doc, "deleteDeletedCount"),
+    deleteLastError: getStringField(doc, "deleteLastError") || "",
     updatedAtMs
   };
+}
+
+function escapeRegExpLiteral(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildStrictInboxPathRegex(docRootPath, campaignId) {
+  const rootPrefix = escapeRegExpLiteral(`${docRootPath}/users/`);
+  const exactCampaignId = escapeRegExpLiteral(campaignId);
+  return new RegExp(`^${rootPrefix}([A-Za-z0-9._-]{1,128})/notifications/${exactCampaignId}$`);
+}
+
+function isMissingIndexError(status, message) {
+  if (status !== 400 && status !== 412) return false;
+  const text = String(message || "").toLowerCase();
+  return text.includes("index") || text.includes("collection_group") || text.includes("collection group");
+}
+
+async function checkpointDeletingCampaign({
+  campaignUrl,
+  serviceAccessToken,
+  deletedInboxCount,
+  deleteLastError,
+  nowIso,
+  tracker
+}) {
+  if (!tracker.canSpend(1)) return false;
+  const mask = ["status", "deleteDeletedCount", "deleteLastError", "updatedAt"]
+    .map((f) => `updateMask.fieldPaths=${f}`)
+    .join("&");
+  try {
+    const res = await tracker.fetch(`${campaignUrl}?${mask}&currentDocument.exists=true`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${serviceAccessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        fields: {
+          status: { stringValue: "DELETING" },
+          deleteDeletedCount: { integerValue: String(deletedInboxCount) },
+          deleteLastError: { stringValue: sanitizeError(deleteLastError || "") },
+          updatedAt: { timestampValue: nowIso }
+        }
+      })
+    });
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function handleDeleteCampaignRequest({
+  campaignId,
+  projectId,
+  docRootPath,
+  firestoreBase,
+  serviceAccessToken,
+  env,
+  tracker,
+  deleteBatchSize,
+  nowMsImpl
+}) {
+  const serviceAccountMatchesProject = getServiceAccountProjectMatch(env, projectId);
+  const campaignDocumentPath = `notification_campaigns/${campaignId}`;
+  const campaignFirestorePath = `${docRootPath}/${campaignDocumentPath}`;
+  const campaignUrl = `${firestoreBase}/notification_campaigns/${encodeURIComponent(campaignId)}`;
+
+  // 1. Fetch authoritative campaign document
+  let campaignRes;
+  try {
+    campaignRes = await tracker.fetch(campaignUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${serviceAccessToken}` }
+    });
+  } catch (err) {
+    return jsonResponse(503, {
+      ok: false,
+      retryable: true,
+      status: "FIRESTORE_ERROR",
+      campaignId,
+      projectId,
+      database: "(default)",
+      operation: "delete_lookup_campaign",
+      error: `Network error loading campaign before delete: ${sanitizeError(err?.message)}`
+    });
+  }
+
+  if (campaignRes.status === 404) {
+    return jsonResponse(200, {
+      ok: true,
+      deleted: true,
+      alreadyDeleted: true,
+      completed: true,
+      hasMore: false,
+      campaignId,
+      status: "DELETED",
+      deletedInboxCount: 0,
+      batchesExecuted: 0,
+      subrequestsUsed: tracker.used,
+      subrequestBudget: tracker.limit,
+      message: "Campaign was already deleted."
+    });
+  }
+
+  if (campaignRes.status === 403) {
+    const fsErr = await readFirestoreErrorInfo(campaignRes);
+    return jsonResponse(403, {
+      ok: false,
+      status: "FORBIDDEN",
+      code: "FIRESTORE_PERMISSION_DENIED",
+      campaignId,
+      projectId,
+      database: "(default)",
+      documentPath: campaignDocumentPath,
+      firestorePath: campaignFirestorePath,
+      serviceAccountMatchesProject,
+      upstreamStatus: campaignRes.status,
+      firestoreErrorStatus: fsErr.errorStatus,
+      error: "Worker service account lacks permission to read campaign for deletion."
+    });
+  }
+
+  if (!campaignRes.ok) {
+    const fsErr = await readFirestoreErrorInfo(campaignRes);
+    return jsonResponse(503, {
+      ok: false,
+      retryable: isRetryableHttpStatus(campaignRes.status),
+      status: "FIRESTORE_ERROR",
+      campaignId,
+      projectId,
+      database: "(default)",
+      upstreamStatus: campaignRes.status,
+      firestoreErrorStatus: fsErr.errorStatus,
+      error: `Failed loading campaign before delete (HTTP ${campaignRes.status}).`
+    });
+  }
+
+  const campaignDoc = await campaignRes.json();
+  const campaign = parseCampaignDoc(campaignDoc, campaignId);
+  const nowIso = new Date(nowMsImpl()).toISOString();
+
+  // 2. Strictly block deletion of ALL PROCESSING campaigns (active AND stale >= 90s)
+  if (campaign.status === "PROCESSING") {
+    return jsonResponse(409, {
+      ok: false,
+      status: "PROCESSING",
+      code: "CAMPAIGN_PROCESSING",
+      campaignId,
+      retryable: false,
+      subrequestsUsed: tracker.used,
+      subrequestBudget: tracker.limit,
+      error: "Campaign is currently PROCESSING and cannot be deleted. Wait for completion or recover stale processing first."
+    });
+  }
+
+  let deletedInboxCount = campaign.status === "DELETING" ? Math.max(0, campaign.deleteDeletedCount || 0) : 0;
+
+  // 3. Atomically transition non-DELETING campaign to DELETING so dispatch cannot race or recreate it
+  if (campaign.status !== "DELETING") {
+    const lockMask = ["status", "deleteDeletedCount", "deleteLastError", "updatedAt"]
+      .map((f) => `updateMask.fieldPaths=${f}`)
+      .join("&");
+    const lockUrl = campaignDoc.updateTime
+      ? `${campaignUrl}?${lockMask}&currentDocument.updateTime=${encodeURIComponent(campaignDoc.updateTime)}`
+      : `${campaignUrl}?${lockMask}&currentDocument.exists=true`;
+
+    let lockRes;
+    try {
+      lockRes = await tracker.fetch(lockUrl, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${serviceAccessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          fields: {
+            status: { stringValue: "DELETING" },
+            deleteDeletedCount: { integerValue: "0" },
+            deleteLastError: { stringValue: "" },
+            updatedAt: { timestampValue: nowIso }
+          }
+        })
+      });
+    } catch (err) {
+      return jsonResponse(503, {
+        ok: false,
+        retryable: true,
+        status: "FIRESTORE_ERROR",
+        campaignId,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: `Network error locking campaign for deletion: ${sanitizeError(err?.message)}`
+      });
+    }
+
+    if (lockRes.status === 404) {
+      return jsonResponse(200, {
+        ok: true,
+        deleted: true,
+        alreadyDeleted: true,
+        completed: true,
+        hasMore: false,
+        campaignId,
+        status: "DELETED",
+        deletedInboxCount: 0,
+        batchesExecuted: 0,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        message: "Campaign was already deleted."
+      });
+    }
+    if (lockRes.status === 409 || lockRes.status === 412) {
+      return jsonResponse(409, {
+        ok: false,
+        retryable: false,
+        status: "CONFLICT",
+        code: "CAMPAIGN_CONFLICT",
+        campaignId,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: "Campaign state changed concurrently; please refresh and try again."
+      });
+    }
+    if (!lockRes.ok) {
+      return jsonResponse(503, {
+        ok: false,
+        retryable: isRetryableHttpStatus(lockRes.status),
+        status: "FIRESTORE_ERROR",
+        campaignId,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: `Failed locking campaign for deletion (HTTP ${lockRes.status}).`
+      });
+    }
+  }
+
+  // 4. ALWAYS run exact-campaignId collectionGroup query (never trust campaign counters)
+  const allowedInboxPathRegex = buildStrictInboxPathRegex(docRootPath, campaignId);
+  let batchesExecuted = 0;
+
+  while (true) {
+    // Keep at least 2 subrequests reserved to checkpoint DELETING state or DELETE the campaign doc
+    if (!tracker.canSpend(3)) {
+      const pauseIso = new Date(nowMsImpl()).toISOString();
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: "",
+        nowIso: pauseIso,
+        tracker
+      });
+      return jsonResponse(200, {
+        ok: true,
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        message: `Deleted ${deletedInboxCount} inbox item(s); continuing remaining batches.`
+      });
+    }
+
+    const queryBody = {
+      structuredQuery: {
+        from: [{ collectionId: "notifications", allDescendants: true }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "campaignId" },
+            op: "EQUAL",
+            value: { stringValue: campaignId }
+          }
+        },
+        select: {
+          fields: [{ fieldPath: "__name__" }]
+        },
+        limit: deleteBatchSize
+      }
+    };
+
+    let queryRes;
+    try {
+      queryRes = await tracker.fetch(`${firestoreBase}:runQuery`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serviceAccessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(queryBody)
+      });
+    } catch (err) {
+      const errMsg = `Network error querying recipient inbox documents: ${sanitizeError(err?.message)}`;
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(503, {
+        ok: false,
+        retryable: true,
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    if (!queryRes.ok) {
+      const fsErr = await readFirestoreErrorInfo(queryRes);
+      const missingIdx = isMissingIndexError(queryRes.status, fsErr.errorMessage);
+      const errMsg = missingIdx
+        ? "Missing Firestore single-field collection group index on notifications.campaignId. Create the index in Firebase Console or deploy firestore.indexes.json, then resume delete."
+        : `Failed querying inbox documents for campaign (HTTP ${queryRes.status}): ${sanitizeError(fsErr.errorMessage || fsErr.errorStatus || "Query error")}`;
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(missingIdx ? 503 : 503, {
+        ok: false,
+        retryable: !missingIdx && isRetryableHttpStatus(queryRes.status),
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        code: missingIdx ? "MISSING_COLLECTION_GROUP_INDEX" : "INBOX_QUERY_FAILED",
+        upstreamStatus: queryRes.status,
+        firestoreErrorStatus: fsErr.errorStatus,
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    let rows;
+    try {
+      const parsed = await queryRes.json();
+      rows = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      const errMsg = "Inbox query returned invalid JSON.";
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(503, {
+        ok: false,
+        retryable: true,
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    const docNames = [];
+    let rejectedPathCount = 0;
+    for (const row of rows) {
+      const docName = row?.document?.name;
+      if (!docName || typeof docName !== "string") continue;
+      if (!allowedInboxPathRegex.test(docName)) {
+        rejectedPathCount += 1;
+        continue;
+      }
+      docNames.push(docName);
+    }
+
+    if (rejectedPathCount > 0) {
+      const errMsg = `Safety abort: inbox query returned ${rejectedPathCount} unexpected document path(s) outside users/{uid}/notifications/${campaignId}. Refused to delete.`;
+      logDiagnostic("warn", "campaign_delete_rejected_paths", {
+        campaignId,
+        rejectedPathCount,
+        acceptedPathCount: docNames.length
+      }, nowMsImpl);
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(500, {
+        ok: false,
+        retryable: false,
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        code: "UNEXPECTED_INBOX_PATH",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    // Query returned zero matching inbox documents -> safe to delete the campaign doc itself
+    if (docNames.length === 0) {
+      let delRes;
+      try {
+        delRes = await tracker.fetch(`${campaignUrl}?currentDocument.exists=true`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${serviceAccessToken}` }
+        });
+      } catch (err) {
+        const errMsg = `Network error deleting campaign document: ${sanitizeError(err?.message)}`;
+        await checkpointDeletingCampaign({
+          campaignUrl,
+          serviceAccessToken,
+          deletedInboxCount,
+          deleteLastError: errMsg,
+          nowIso: new Date(nowMsImpl()).toISOString(),
+          tracker
+        });
+        return jsonResponse(503, {
+          ok: false,
+          retryable: true,
+          deleted: false,
+          completed: false,
+          hasMore: true,
+          campaignId,
+          status: "DELETING",
+          deletedInboxCount,
+          batchesExecuted,
+          subrequestsUsed: tracker.used,
+          subrequestBudget: tracker.limit,
+          error: errMsg
+        });
+      }
+
+      if (delRes.ok || delRes.status === 404) {
+        logDiagnostic("info", "campaign_deleted", {
+          campaignId,
+          deletedInboxCount,
+          batchesExecuted,
+          subrequestsUsed: tracker.used,
+          subrequestBudget: tracker.limit
+        }, nowMsImpl);
+        return jsonResponse(200, {
+          ok: true,
+          deleted: true,
+          completed: true,
+          hasMore: false,
+          campaignId,
+          status: "DELETED",
+          deletedInboxCount,
+          batchesExecuted,
+          subrequestsUsed: tracker.used,
+          subrequestBudget: tracker.limit,
+          message: deletedInboxCount > 0
+            ? `Deleted campaign and ${deletedInboxCount} recipient inbox notification(s).`
+            : "Deleted campaign from history."
+        });
+      }
+
+      const errMsg = `Failed deleting campaign document after clearing inboxes (HTTP ${delRes.status}).`;
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(503, {
+        ok: false,
+        retryable: isRetryableHttpStatus(delRes.status),
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    // Delete matched inbox documents in a single :commit call
+    let commitRes;
+    try {
+      commitRes = await tracker.fetch(`${firestoreBase}:commit`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serviceAccessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          writes: docNames.map((name) => ({ delete: name }))
+        })
+      });
+    } catch (err) {
+      const errMsg = `Network error batch deleting inbox notifications: ${sanitizeError(err?.message)}`;
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(503, {
+        ok: false,
+        retryable: true,
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    if (!commitRes.ok) {
+      const fsErr = await readFirestoreErrorInfo(commitRes);
+      const errMsg = `Batch inbox delete failed (HTTP ${commitRes.status}): ${sanitizeError(fsErr.errorMessage || fsErr.errorStatus || "Commit error")}`;
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(503, {
+        ok: false,
+        retryable: isRetryableHttpStatus(commitRes.status),
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    let commitJson;
+    try {
+      commitJson = await commitRes.json();
+    } catch {
+      commitJson = null;
+    }
+    const writeResults = Array.isArray(commitJson?.writeResults) ? commitJson.writeResults : null;
+    if (!writeResults || writeResults.length !== docNames.length) {
+      const errMsg = `Batch inbox delete returned incomplete writeResults (${writeResults?.length ?? 0}/${docNames.length}).`;
+      await checkpointDeletingCampaign({
+        campaignUrl,
+        serviceAccessToken,
+        deletedInboxCount,
+        deleteLastError: errMsg,
+        nowIso: new Date(nowMsImpl()).toISOString(),
+        tracker
+      });
+      return jsonResponse(503, {
+        ok: false,
+        retryable: true,
+        deleted: false,
+        completed: false,
+        hasMore: true,
+        campaignId,
+        status: "DELETING",
+        deletedInboxCount,
+        batchesExecuted,
+        subrequestsUsed: tracker.used,
+        subrequestBudget: tracker.limit,
+        error: errMsg
+      });
+    }
+
+    deletedInboxCount += docNames.length;
+    batchesExecuted += 1;
+  }
 }
 
 function extractDocId(fullName) {
@@ -2381,6 +3420,65 @@ function decodeBase64UrlToString(b64url) {
   return new TextDecoder().decode(decodeBase64UrlToBytes(b64url));
 }
 
+const MAX_RECIPIENT_UID_HASHES = 20;
+
+export async function hashUidShort(uid) {
+  const raw = String(uid || "").trim();
+  if (!raw) return "";
+  const data = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < 4; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function buildRecipientUidDiagnostics({
+  recipientUidSet,
+  inboxWrittenUidSet,
+  fcmTargetUidSet
+}) {
+  let uidSetsAligned = true;
+  for (const uid of fcmTargetUidSet) {
+    if (!inboxWrittenUidSet.has(uid)) {
+      uidSetsAligned = false;
+      break;
+    }
+  }
+  if (uidSetsAligned) {
+    for (const uid of inboxWrittenUidSet) {
+      if (!recipientUidSet.has(uid)) {
+        uidSetsAligned = false;
+        break;
+      }
+    }
+  }
+
+  const hashCapped = async (setObj) => {
+    const arr = [...setObj];
+    const sliced = arr.slice(0, MAX_RECIPIENT_UID_HASHES);
+    const hashes = await Promise.all(sliced.map((uid) => hashUidShort(uid)));
+    return {
+      hashes: hashes.filter(Boolean),
+      truncated: arr.length > MAX_RECIPIENT_UID_HASHES
+    };
+  };
+
+  const rec = await hashCapped(recipientUidSet);
+  const inb = await hashCapped(inboxWrittenUidSet);
+  const fcm = await hashCapped(fcmTargetUidSet);
+
+  return {
+    recipientUidHashes: rec.hashes,
+    inboxWrittenUidHashes: inb.hashes,
+    fcmTargetUidHashes: fcm.hashes,
+    recipientDiagTruncated: rec.truncated || inb.truncated || fcm.truncated,
+    uidSetsAligned
+  };
+}
+
 function isRetryableHttpStatus(status) {
   const code = Number(status);
   return code === 408 || code === 429 || (code >= 500 && code <= 599);
@@ -2403,12 +3501,55 @@ function logDiagnostic(level, event, details = {}, nowMsImpl = Date.now) {
   }
 }
 
+function getServiceAccountProjectMatch(env, expectedProjectId) {
+  try {
+    const raw = env?.FIREBASE_SERVICE_ACCOUNT_JSON;
+    if (!raw) return null;
+    const sa = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const saProject = typeof sa?.project_id === "string" ? sa.project_id.trim() : "";
+    if (!saProject) return null;
+    return saProject === expectedProjectId;
+  } catch {
+    return null;
+  }
+}
+
+async function readFirestoreErrorInfo(res) {
+  try {
+    const rawText = await res.text();
+    if (!rawText) {
+      return { errorStatus: "UNKNOWN", errorMessage: `HTTP ${res.status}` };
+    }
+    try {
+      const parsed = JSON.parse(rawText);
+      const errObj = parsed?.error || {};
+      const status = typeof errObj.status === "string" && errObj.status.trim()
+        ? errObj.status.trim().toUpperCase()
+        : (res.status === 404 ? "NOT_FOUND" : res.status === 403 ? "PERMISSION_DENIED" : "UNKNOWN");
+      const msg = sanitizeError(errObj.message || `HTTP ${res.status}`);
+      return { errorStatus: status, errorMessage: msg };
+    } catch {
+      return {
+        errorStatus: res.status === 404 ? "NOT_FOUND" : res.status === 403 ? "PERMISSION_DENIED" : "UNKNOWN",
+        errorMessage: sanitizeError(rawText)
+      };
+    }
+  } catch {
+    return { errorStatus: "UNKNOWN", errorMessage: `HTTP ${res.status}` };
+  }
+}
+
 function sanitizeError(msg) {
   return String(msg || "Unknown error")
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*/g, "[REDACTED_JWT]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
     .replace(/assertion=[A-Za-z0-9._~%-]+/gi, "assertion=[REDACTED]")
-    .replace(/"?(access_token|private_key|id_token|refresh_token)"?\s*[:=]\s*"?[^",\s}]+"?/gi, "$1=[REDACTED]")
+    .replace(/"?(access_token|private_key|id_token|refresh_token|fcm_token|secret|password)"?\s*[:=]\s*"?[^",\s}]+"?/gi, "$1=[REDACTED]")
+    .replace(/\b(uid|user_id|userId|createdByUid)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED_UID]")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
     .slice(0, 300);
 }
 

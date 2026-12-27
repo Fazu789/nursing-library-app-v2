@@ -1989,6 +1989,9 @@ fun AdminScreen(
           onRetryCampaign = { campaignId ->
             viewModel.retryNotificationCampaignSuspend(campaignId)
           },
+          onDeleteCampaign = { campaignId, onProgress ->
+            viewModel.deleteNotificationCampaignSuspend(campaignId, onProgress = onProgress)
+          },
           onFeedback = { message, isError ->
             actionFeedbackIsError = isError
             actionFeedbackMessage = message

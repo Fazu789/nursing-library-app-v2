@@ -70,8 +70,11 @@ class PushNotificationRepository(
   private val maxHttp202Polls: Int = DEFAULT_MAX_HTTP_202_POLLS,
   private val maxMidContinuationNetworkRetries: Int = DEFAULT_MAX_MID_CONTINUATION_NETWORK_RETRIES,
   private val maxFirstAttemptTransientRetries: Int = DEFAULT_MAX_FIRST_ATTEMPT_TRANSIENT_RETRIES,
-  private val campaignServerStateProvider: (suspend (String) -> NotificationCampaign?)? = null
+  private val campaignServerStateProvider: (suspend (String) -> NotificationCampaign?)? = null,
+  private val useCloudBackendProvider: (() -> Boolean)? = null
 ) {
+  private val isCloudModeActive: Boolean
+    get() = useCloudBackendProvider?.invoke() ?: useCloudBackend
   data class CampaignFirestoreDiagnostic(
     val code: String,
     val logMessage: String,
@@ -208,7 +211,7 @@ class PushNotificationRepository(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val cloudFirestore: FirebaseFirestore?
-    get() = if (useCloudBackend) FirebaseConfig.firestore else null
+    get() = if (isCloudModeActive) FirebaseConfig.firestore else null
 
   // Per-user inbox state
   private val _userNotifications = MutableStateFlow<List<UserInboxNotification>>(emptyList())
@@ -245,6 +248,72 @@ class PushNotificationRepository(
   internal var campaignWriteTimeoutMs: Long = 15_000L
   internal var dispatchIdTokenTimeoutMs: Long = 10_000L
   internal var campaignBackendOverride: FirestoreCampaignBackend? = null
+
+  /**
+   * Optional test-only hook receiving structured, PII-safe campaign diagnostic log events.
+   */
+  internal var campaignDiagnosticLoggerForTesting: ((level: String, event: String, message: String) -> Unit)? = null
+
+  internal data class CampaignSnapshotEntry(
+    val campaign: NotificationCampaign?,
+    val hasPendingWrites: Boolean
+  )
+
+  internal data class CampaignSnapshotApplyResult(
+    val confirmedCampaigns: List<NotificationCampaign>,
+    val totalDocs: Int,
+    val pendingWriteCount: Int,
+    val isFromCache: Boolean
+  )
+
+  private val confirmedServerCampaignsById = linkedMapOf<String, NotificationCampaign>()
+
+  internal fun sanitizeCampaignDiagnosticMessage(raw: String?): String {
+    if (raw.isNullOrBlank()) return "none"
+    return raw
+      .replace(Regex("Bearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
+      .replace(Regex("\\beyJ[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]*"), "[REDACTED_JWT]")
+      .replace(Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"), "[REDACTED_EMAIL]")
+      .replace(
+        Regex(
+          "\\b(access_token|id_token|refresh_token|private_key|fcm_token|token|secret|password|authorization)\\s*[:=]\\s*(\"[^\"]*\"|'[^']*'|[^\\s,;]+)",
+          RegexOption.IGNORE_CASE
+        )
+      ) { match -> "${match.groupValues[1]}=[REDACTED]" }
+      .replace(
+        Regex(
+          "\\b(uid|user_id|userId|createdByUid)\\s*[:=]\\s*(\"[^\"]*\"|'[^']*'|[^\\s,;]+)",
+          RegexOption.IGNORE_CASE
+        )
+      ) { match -> "${match.groupValues[1]}=[REDACTED_UID]" }
+      .replace(Regex("[\\r\\n]+"), " ")
+      .trim()
+      .take(240)
+      .ifBlank { "none" }
+  }
+
+  private fun logCampaignDiagnostic(
+    level: String,
+    event: String,
+    fields: Map<String, Any?>,
+    throwable: Throwable? = null
+  ) {
+    val serializedFields = fields.entries.joinToString(separator = " ") { (key, value) ->
+      val safeValue = when (value) {
+        null -> "null"
+        is Boolean, is Number -> value.toString()
+        else -> sanitizeCampaignDiagnosticMessage(value.toString())
+      }
+      "$key=$safeValue"
+    }
+    val formatted = "[PushNotifRepo] event=$event $serializedFields"
+    when (level) {
+      "E" -> if (throwable != null) Log.e(TAG, formatted, throwable) else Log.e(TAG, formatted)
+      "W" -> if (throwable != null) Log.w(TAG, formatted, throwable) else Log.w(TAG, formatted)
+      else -> Log.i(TAG, formatted)
+    }
+    campaignDiagnosticLoggerForTesting?.invoke(level, event, formatted)
+  }
 
   private fun isAuthOrPermissionError(fse: FirebaseFirestoreException): Boolean {
     return fse.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
@@ -382,11 +451,16 @@ class PushNotificationRepository(
   }
 
   private fun mergeWithLocalDiagnostics(remote: NotificationCampaign): NotificationCampaign {
-    if (remote.status == NotificationCampaignStatus.ACCEPTED_BY_FCM) {
+    if (remote.status == NotificationCampaignStatus.ACCEPTED_BY_FCM ||
+      remote.status == NotificationCampaignStatus.DELETING
+    ) {
       localDispatchDiagnostics.remove(remote.id)
       clearAutoNotificationFailure(remote.id)
       unenrollDurableAutoCampaign(remote.id)
       continuationScheduler.cancelContinuation(remote.id)
+      if (remote.status == NotificationCampaignStatus.DELETING) {
+        pendingAutoNotificationRequests.remove(remote.id)
+      }
       return remote
     }
     val diag = localDispatchDiagnostics[remote.id] ?: return remote
@@ -428,8 +502,65 @@ class PushNotificationRepository(
     return merged
   }
 
+  /**
+   * Filters uncommitted pending local writes out of campaign listener updates and prevents
+   * partial or empty cache snapshots from deleting already server-confirmed campaign history.
+   */
+  internal fun applyCampaignListenerSnapshot(
+    entries: List<CampaignSnapshotEntry>,
+    isFromCache: Boolean
+  ): CampaignSnapshotApplyResult {
+    var pendingWriteCount = 0
+    val confirmedFromSnapshot = mutableListOf<NotificationCampaign>()
+    entries.forEach { entry ->
+      if (entry.hasPendingWrites) {
+        pendingWriteCount++
+      } else {
+        entry.campaign?.let { confirmedFromSnapshot.add(it) }
+      }
+    }
+
+    val effectiveConfirmed = synchronized(confirmedServerCampaignsById) {
+      if (isFromCache) {
+        confirmedFromSnapshot.forEach { campaign ->
+          val existing = confirmedServerCampaignsById[campaign.id]
+          if (existing == null || campaign.updatedAtMillis >= existing.updatedAtMillis) {
+            confirmedServerCampaignsById[campaign.id] = campaign
+          }
+        }
+      } else {
+        confirmedServerCampaignsById.clear()
+        confirmedFromSnapshot.forEach { campaign ->
+          confirmedServerCampaignsById[campaign.id] = campaign
+        }
+      }
+      confirmedServerCampaignsById.values.toList()
+    }
+
+    applyRemoteCampaignSnapshots(effectiveConfirmed)
+    logCampaignDiagnostic(
+      level = if (pendingWriteCount > 0 || isFromCache) "W" else "I",
+      event = "campaign_listener_snapshot",
+      fields = linkedMapOf(
+        "projectId" to FirebaseConfig.PROJECT_ID,
+        "collection" to "/$COLLECTION_CAMPAIGNS",
+        "totalDocs" to entries.size,
+        "confirmedCount" to confirmedFromSnapshot.size,
+        "pendingWriteCount" to pendingWriteCount,
+        "retainedCount" to effectiveConfirmed.size,
+        "isFromCache" to isFromCache
+      )
+    )
+    return CampaignSnapshotApplyResult(
+      confirmedCampaigns = effectiveConfirmed,
+      totalDocs = entries.size,
+      pendingWriteCount = pendingWriteCount,
+      isFromCache = isFromCache
+    )
+  }
+
   private fun upsertCampaignInState(campaign: NotificationCampaign) {
-    if (!useCloudBackend) {
+    if (!isCloudModeActive) {
       localCampaignsById[campaign.id] = campaign
     }
     _campaigns.update { list ->
@@ -583,6 +714,9 @@ class PushNotificationRepository(
               )
             }
           }
+          NotificationCampaignStatus.DELETING -> {
+            cancelPendingCampaignAutomation(campaign.id)
+          }
           null -> {
             val cachedStatus = _campaigns.value.firstOrNull { it.id == campaignId }?.status
             if (cachedStatus == NotificationCampaignStatus.ACCEPTED_BY_FCM) {
@@ -726,6 +860,18 @@ class PushNotificationRepository(
               )
             }
           }
+          NotificationCampaignStatus.DELETING -> {
+            Log.i(TAG, "Automatic ${category.key} campaign ${campaign.id} is being deleted.")
+            AutoNotificationDispatchEvent(
+              id = nowMillisProvider(),
+              campaignId = campaign.id,
+              category = category,
+              contentTitle = contentTitle,
+              status = campaign.status,
+              message = "Push alert for \"$contentTitle\" is being deleted.",
+              isError = false
+            )
+          }
         }
         _lastAutoNotificationEvent.value = event
       },
@@ -774,7 +920,7 @@ class PushNotificationRepository(
     if (activeListenerUid != null && isNewUser) {
       val prevUid = activeListenerUid
       detachAllListenersAndClear()
-      if (useCloudBackend && prevUid != null) {
+      if (isCloudModeActive && prevUid != null) {
         scope.launch {
           FcmTokenManager.unbindDeviceTokenForUser(prevUid)
         }
@@ -783,7 +929,7 @@ class PushNotificationRepository(
 
     activeListenerUid = user.id
 
-    if (useCloudBackend) {
+    if (isCloudModeActive) {
       if (isNewUser || inboxListener == null) {
         attachUserInboxListener(user.id)
       }
@@ -825,7 +971,7 @@ class PushNotificationRepository(
    * cleanly removed from `/users/{uid}/fcm_tokens/{tokenId}` while still authenticated.
    */
   suspend fun prepareForLogout(previousUid: String?, detachListeners: Boolean = true) {
-    if (useCloudBackend && !previousUid.isNullOrBlank()) {
+    if (isCloudModeActive && !previousUid.isNullOrBlank()) {
       FcmTokenManager.unbindDeviceTokenForUser(previousUid)
     }
     if (detachListeners) {
@@ -842,6 +988,9 @@ class PushNotificationRepository(
     activeListenerUid = null
     activeListenerIsAdmin = false
     localDispatchDiagnostics.clear()
+    synchronized(confirmedServerCampaignsById) {
+      confirmedServerCampaignsById.clear()
+    }
     pendingAutoNotificationRequests.clear()
     durableAutoEnrolledCampaignIds.clear()
     autoRecoveryAttemptedCampaignIds.clear()
@@ -975,7 +1124,7 @@ class PushNotificationRepository(
       return
     }
 
-    if (!useCloudBackend) {
+    if (!isCloudModeActive) {
       _isLoadingCampaigns.value = false
       _campaignsError.value = null
       return
@@ -1031,12 +1180,20 @@ class PushNotificationRepository(
           return@addSnapshotListener
         }
         _campaignsError.value = null
-        val parsed = snapshot?.documents?.mapNotNull { parseCampaign(it) } ?: emptyList()
-        applyRemoteCampaignSnapshots(parsed)
-        Log.i(TAG, "Synced ${parsed.size} notification campaigns from /$COLLECTION_CAMPAIGNS")
+        val entries = snapshot?.documents?.map { doc ->
+          CampaignSnapshotEntry(
+            campaign = parseCampaign(doc),
+            hasPendingWrites = doc.metadata.hasPendingWrites()
+          )
+        } ?: emptyList()
+        val isFromCache = snapshot?.metadata?.isFromCache ?: false
+        val applied = applyCampaignListenerSnapshot(entries = entries, isFromCache = isFromCache)
 
-        if (FirebaseConfig.isPushNotificationDispatchConfigured()) {
-          val recoverableEnrolledIds = findAutoRecoverableEnrolledCampaignIds(parsed, nowMillisProvider())
+        if (!isFromCache && FirebaseConfig.isPushNotificationDispatchConfigured()) {
+          val recoverableEnrolledIds = findAutoRecoverableEnrolledCampaignIds(
+            applied.confirmedCampaigns,
+            nowMillisProvider()
+          )
           if (recoverableEnrolledIds.isNotEmpty()) {
             hasTriggeredInitialQueuedRecovery = true
             scope.launch {
@@ -1063,6 +1220,7 @@ class PushNotificationRepository(
       if (campaign.id in inFlightCampaignIds) return@mapNotNull null
       if (campaign.id in autoRecoveryAttemptedCampaignIds) return@mapNotNull null
       if (campaign.status == NotificationCampaignStatus.ACCEPTED_BY_FCM) return@mapNotNull null
+      if (campaign.status == NotificationCampaignStatus.DELETING) return@mapNotNull null
 
       val elapsedMs = (nowMillis - campaign.updatedAtMillis).coerceAtLeast(0L)
       val isStaleProcessing = campaign.status == NotificationCampaignStatus.PROCESSING &&
@@ -1147,7 +1305,7 @@ class PushNotificationRepository(
       return Result.failure(SecurityException(diag.userFacingMessage))
     }
 
-    if (!useCloudBackend) {
+    if (!isCloudModeActive) {
       _isLoadingCampaigns.value = false
       _campaignsError.value = null
       return Result.success(_campaigns.value)
@@ -1201,11 +1359,17 @@ class PushNotificationRepository(
           .get(Source.SERVER)
           .awaitResult()
       }
-      val parsed = snapshot.documents.mapNotNull { parseCampaign(it) }
-      val merged = applyRemoteCampaignSnapshots(parsed)
+      val entries = snapshot.documents.map { doc ->
+        CampaignSnapshotEntry(
+          campaign = parseCampaign(doc),
+          hasPendingWrites = doc.metadata.hasPendingWrites()
+        )
+      }
+      val applied = applyCampaignListenerSnapshot(entries = entries, isFromCache = false)
+      val merged = _campaigns.value
       _campaignsError.value = null
       _isLoadingCampaigns.value = false
-      Log.i(TAG, "Refreshed ${parsed.size} notification campaigns from /$COLLECTION_CAMPAIGNS SERVER")
+      Log.i(TAG, "Refreshed ${applied.confirmedCampaigns.size} server-confirmed notification campaigns from /$COLLECTION_CAMPAIGNS SERVER")
       attachCampaignsListener()
       Result.success(merged)
     } catch (fse: FirebaseFirestoreException) {
@@ -1236,7 +1400,7 @@ class PushNotificationRepository(
       detachAllListenersAndClear()
       return
     }
-    if (useCloudBackend) {
+    if (isCloudModeActive) {
       attachUserInboxListener(user.id)
       attachUserSettingsListener(user.id)
     } else {
@@ -1380,7 +1544,7 @@ class PushNotificationRepository(
     if (cleanId.isEmpty()) {
       return Result.failure(IllegalArgumentException("Invalid notification ID."))
     }
-    if (useCloudBackend) {
+    if (isCloudModeActive) {
       val authUid = authUidProvider()
       if (authUid.isNullOrBlank() || authUid != user.id) {
         return Result.failure(SecurityException("[UNAUTHENTICATED] Sign in session mismatch. Please sign in again."))
@@ -1483,7 +1647,7 @@ class PushNotificationRepository(
     if (!user.isActive) {
       return Result.failure(SecurityException("Account is inactive."))
     }
-    if (useCloudBackend) {
+    if (isCloudModeActive) {
       val authUid = authUidProvider()
       if (authUid.isNullOrBlank() || authUid != user.id) {
         return Result.failure(SecurityException("[UNAUTHENTICATED] Sign in session mismatch. Please sign in again."))
@@ -2083,7 +2247,7 @@ class PushNotificationRepository(
     val cleanCreatedByName = actor.fullName.trim().ifBlank { "Administrator" }.take(120)
 
     val now = nowMillisProvider()
-    val initialStatus = if (!useCloudBackend || FirebaseConfig.isPushNotificationDispatchConfigured()) {
+    val initialStatus = if (!isCloudModeActive || FirebaseConfig.isPushNotificationDispatchConfigured()) {
       NotificationCampaignStatus.QUEUED
     } else {
       NotificationCampaignStatus.BACKEND_NOT_CONFIGURED
@@ -2120,6 +2284,20 @@ class PushNotificationRepository(
 
     return withCampaignMutex(cleanCampaignId) {
       val backend = resolveCampaignBackend()
+      logCampaignDiagnostic(
+        level = if (isCloudModeActive && backend == null) "E" else "I",
+        event = "campaign_create_backend_check",
+        fields = linkedMapOf(
+          "projectId" to FirebaseConfig.PROJECT_ID,
+          "collection" to "/$COLLECTION_CAMPAIGNS",
+          "campaignId" to cleanCampaignId,
+          "isCloudModeActive" to isCloudModeActive,
+          "hasFirestoreBackend" to (backend != null),
+          "isAutomatic" to isAutomatic,
+          "status" to campaign.status.key,
+          "semesterCount" to campaign.targetSemesters.size
+        )
+      )
       if (backend != null) {
         val authUid = authUidProvider()
         if (authUid.isNullOrBlank() || authUid != actor.id) {
@@ -2184,25 +2362,67 @@ class PushNotificationRepository(
                   val retried = retryExistingCloudCampaignSuspend(backend, existingCampaign)
                   return@withCampaignMutex Result.success(retried)
                 }
+                NotificationCampaignStatus.DELETING -> {
+                  cancelPendingCampaignAutomation(cleanCampaignId)
+                  Log.i(TAG, "Skipping dispatch for campaign $cleanCampaignId (currently DELETING).")
+                  return@withCampaignMutex Result.failure(
+                    IllegalStateException("Campaign is currently being deleted and cannot be dispatched.")
+                  )
+                }
               }
             }
 
             stage = "create"
             var confirmedCampaign = campaign
             try {
+              logCampaignDiagnostic(
+                level = "I",
+                event = "campaign_set_start",
+                fields = linkedMapOf(
+                  "projectId" to FirebaseConfig.PROJECT_ID,
+                  "collection" to "/$COLLECTION_CAMPAIGNS",
+                  "campaignId" to cleanCampaignId,
+                  "status" to campaign.status.key,
+                  "isAutomatic" to campaign.isAutomatic,
+                  "hasActionUrl" to !campaign.actionUrl.isNullOrBlank()
+                )
+              )
               withTimeout(campaignWriteTimeoutMs) {
                 backend.setCampaign(cleanCampaignId, buildCampaignCreateMap(campaign))
               }
+              logCampaignDiagnostic(
+                level = "I",
+                event = "campaign_set_success",
+                fields = linkedMapOf(
+                  "projectId" to FirebaseConfig.PROJECT_ID,
+                  "collection" to "/$COLLECTION_CAMPAIGNS",
+                  "campaignId" to cleanCampaignId
+                )
+              )
               stage = "verify"
               val verifiedOnServer = withTimeout(campaignReadTimeoutMs) {
                 backend.getServerCampaign(cleanCampaignId)
               }
-              if (verifiedOnServer == null) {
-                val msg = "Campaign write returned but /$COLLECTION_CAMPAIGNS/$cleanCampaignId was not found on Source.SERVER (project=${FirebaseConfig.PROJECT_ID}). Aborting push dispatch to prevent HTTP 404."
+              val matchesId = verifiedOnServer != null && verifiedOnServer.id == cleanCampaignId
+              logCampaignDiagnostic(
+                level = if (matchesId) "I" else "E",
+                event = "campaign_verify_result",
+                fields = linkedMapOf(
+                  "projectId" to FirebaseConfig.PROJECT_ID,
+                  "collection" to "/$COLLECTION_CAMPAIGNS",
+                  "campaignId" to cleanCampaignId,
+                  "found" to (verifiedOnServer != null),
+                  "returnedId" to (verifiedOnServer?.id ?: "null"),
+                  "status" to (verifiedOnServer?.status?.key ?: "null"),
+                  "matchesId" to matchesId
+                )
+              )
+              if (!matchesId) {
+                val msg = "Campaign write returned but /$COLLECTION_CAMPAIGNS/$cleanCampaignId was not confirmed on Source.SERVER (project=${FirebaseConfig.PROJECT_ID}, returnedId=${verifiedOnServer?.id ?: "null"}). Aborting push dispatch to prevent HTTP 404."
                 Log.e(TAG, msg)
                 return@withCampaignMutex Result.failure(IllegalStateException(msg))
               }
-              confirmedCampaign = verifiedOnServer
+              confirmedCampaign = verifiedOnServer!!
             } catch (ce: TimeoutCancellationException) {
               Log.w(TAG, "Timed out creating/verifying campaign $cleanCampaignId after ${stage}; checking server state.")
               val landed = runCatching {
@@ -2210,9 +2430,24 @@ class PushNotificationRepository(
                   backend.getServerCampaign(cleanCampaignId)
                 }
               }.getOrNull()
-              if (landed != null) {
+              val landedMatchesId = landed != null && landed.id == cleanCampaignId
+              logCampaignDiagnostic(
+                level = if (landedMatchesId) "W" else "E",
+                event = "campaign_create_timeout",
+                fields = linkedMapOf(
+                  "projectId" to FirebaseConfig.PROJECT_ID,
+                  "collection" to "/$COLLECTION_CAMPAIGNS",
+                  "campaignId" to cleanCampaignId,
+                  "stage" to stage,
+                  "landedFound" to (landed != null),
+                  "landedId" to (landed?.id ?: "null"),
+                  "landedStatus" to (landed?.status?.key ?: "null")
+                ),
+                throwable = ce
+              )
+              if (landedMatchesId) {
                 Log.i(TAG, "Server check confirmed campaign $cleanCampaignId exists on /$COLLECTION_CAMPAIGNS despite timeout.")
-                confirmedCampaign = landed
+                confirmedCampaign = landed!!
               } else {
                 val msg = "[TIMEOUT] Timed out saving notification campaign to Cloud Firestore before the server confirmed creation. Check your connection and tap Retry."
                 Log.e(TAG, msg, ce)
@@ -2223,7 +2458,15 @@ class PushNotificationRepository(
             if (confirmedCampaign.isAutomatic) {
               enrollDurableAutoCampaign(cleanCampaignId)
             }
+            synchronized(confirmedServerCampaignsById) {
+              confirmedServerCampaignsById[confirmedCampaign.id] = confirmedCampaign
+            }
             upsertCampaignInState(confirmedCampaign)
+            Log.i(
+              TAG,
+              "Confirmed campaign saved on Source.SERVER before dispatch " +
+                "(project=${FirebaseConfig.PROJECT_ID}, collection=/$COLLECTION_CAMPAIGNS, campaignId=${confirmedCampaign.id}, status=${confirmedCampaign.status.key})."
+            )
 
             // Dispatch via trusted free-tier backend Worker (never embeds FCM credentials in Android)
             val dispatched = dispatchToBackendAndUpdateLocal(confirmedCampaign, isRetry = false)
@@ -2235,11 +2478,38 @@ class PushNotificationRepository(
               else -> "saving notification campaign"
             }
             val msg = "[TIMEOUT] Timed out while $action in Cloud Firestore. Check your internet connection and tap Retry."
-            Log.e(TAG, "$msg | campaignId=$cleanCampaignId", ce)
+            logCampaignDiagnostic(
+              level = "E",
+              event = "campaign_create_timeout",
+              fields = linkedMapOf(
+                "projectId" to FirebaseConfig.PROJECT_ID,
+                "collection" to "/$COLLECTION_CAMPAIGNS",
+                "campaignId" to cleanCampaignId,
+                "stage" to stage,
+                "landedFound" to false,
+                "landedId" to "null",
+                "landedStatus" to "null"
+              ),
+              throwable = ce
+            )
             return@withCampaignMutex Result.failure(Exception(msg, ce))
           } catch (ce: CancellationException) {
             throw ce
           } catch (fse: FirebaseFirestoreException) {
+            logCampaignDiagnostic(
+              level = "E",
+              event = "campaign_create_firestore_error",
+              fields = linkedMapOf(
+                "projectId" to FirebaseConfig.PROJECT_ID,
+                "collection" to "/$COLLECTION_CAMPAIGNS",
+                "campaignId" to cleanCampaignId,
+                "stage" to stage,
+                "exceptionClass" to fse::class.java.simpleName,
+                "errorCode" to fse.code.name,
+                "message" to fse.message
+              ),
+              throwable = fse
+            )
             if (isAuthOrPermissionError(fse) && !tokenRetried) {
               tokenRetried = true
               if (backend.refreshAuthToken()) {
@@ -2255,13 +2525,31 @@ class PushNotificationRepository(
               isActiveAdmin = true,
               operation = if (stage == "retry") "retry" else "create"
             )
-            Log.e(TAG, "${diag.logMessage} | campaignId=$cleanCampaignId | cause=${fse.message}", fse)
+            Log.e(TAG, "${diag.logMessage} | campaignId=$cleanCampaignId | cause=${sanitizeCampaignDiagnosticMessage(fse.message)}", fse)
             return@withCampaignMutex Result.failure(Exception(diag.userFacingMessage, fse))
           } catch (e: Exception) {
-            Log.e(TAG, "Failed creating notification campaign $cleanCampaignId: ${e.message}", e)
+            logCampaignDiagnostic(
+              level = "E",
+              event = "campaign_create_exception",
+              fields = linkedMapOf(
+                "projectId" to FirebaseConfig.PROJECT_ID,
+                "collection" to "/$COLLECTION_CAMPAIGNS",
+                "campaignId" to cleanCampaignId,
+                "stage" to stage,
+                "exceptionClass" to e::class.java.simpleName,
+                "message" to e.message
+              ),
+              throwable = e
+            )
             return@withCampaignMutex Result.failure(e)
           }
         }
+      }
+
+      if (isCloudModeActive) {
+        val msg = "Cloud Firestore is unavailable for project ${FirebaseConfig.PROJECT_ID}; campaign \"$cleanCampaignId\" was NOT saved in /$COLLECTION_CAMPAIGNS and push dispatch was aborted."
+        Log.e(TAG, msg)
+        return@withCampaignMutex Result.failure(IllegalStateException(msg))
       }
 
       // Local test mode: inspect existing campaign state cleanly
@@ -2287,6 +2575,13 @@ class PushNotificationRepository(
           NotificationCampaignStatus.PARTIAL_FAILURE,
           NotificationCampaignStatus.BACKEND_NOT_CONFIGURED -> {
             Log.i(TAG, "Retrying existing local campaign $cleanCampaignId (${existingLocal.status.key}).")
+          }
+          NotificationCampaignStatus.DELETING -> {
+            cancelPendingCampaignAutomation(cleanCampaignId)
+            Log.i(TAG, "Skipping local dispatch for campaign $cleanCampaignId (currently DELETING).")
+            return@withCampaignMutex Result.failure(
+              IllegalStateException("Campaign is currently being deleted and cannot be dispatched.")
+            )
           }
         }
         val retriedLocal = executeLocalCampaignDispatch(existingLocal, isRetry = true)
@@ -2354,7 +2649,215 @@ class PushNotificationRepository(
       remoteExisting
     }
 
+    val endpointHost = runCatching {
+      java.net.URI(FirebaseConfig.PUSH_NOTIFICATION_DISPATCH_ENDPOINT).host
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "unconfigured"
+    logCampaignDiagnostic(
+      level = "I",
+      event = "campaign_retry_dispatch_start",
+      fields = linkedMapOf(
+        "projectId" to FirebaseConfig.PROJECT_ID,
+        "collection" to "/$COLLECTION_CAMPAIGNS",
+        "campaignId" to remoteExisting.id,
+        "sentCampaignId" to readyCampaign.id,
+        "status" to readyCampaign.status.key,
+        "attemptCount" to readyCampaign.attemptCount,
+        "needsStatusReset" to needsFirestoreStatusReset,
+        "endpointHost" to endpointHost
+      )
+    )
     return dispatchToBackendAndUpdateLocal(readyCampaign, isRetry = true)
+  }
+
+  /**
+   * Cancels all client-side retry, continuation, and auto-recovery state for [campaignId].
+   */
+  internal fun cancelPendingCampaignAutomation(campaignId: String) {
+    val cleanId = campaignId.trim()
+    if (cleanId.isEmpty()) return
+    continuationScheduler.cancelContinuation(cleanId)
+    unenrollDurableAutoCampaign(cleanId)
+    pendingAutoNotificationRequests.remove(cleanId)
+    localDispatchDiagnostics.remove(cleanId)
+    clearAutoNotificationFailure(cleanId)
+  }
+
+  /**
+   * Deletes a notification campaign as a verified active Administrator.
+   *
+   * Safety rules:
+   * - Strictly rejects ALL `PROCESSING` campaigns (active and stale >= 90s).
+   * - Cancels pending WorkManager continuations and auto-recovery before invoking the Worker.
+   * - Always delegates deletion in cloud mode to the Worker `POST /delete-campaign` endpoint,
+   *   which enforces server-side admin verification and runs an exact-`campaignId` collectionGroup
+   *   inbox query before deleting any campaign document (never trusting campaign counters).
+   * - Resumes across multiple bounded batch invocations and reports cumulative progress.
+   */
+  suspend fun deleteCampaignSuspend(
+    campaignId: String,
+    maxBatches: Int = 25,
+    onProgress: ((deletedInboxCount: Int) -> Unit)? = null
+  ): Result<PushCampaignDeleteResult.Deleted> {
+    val actor = currentUserProvider()
+    if (actor == null || actor.role != UserRole.ADMIN || !actor.isActive) {
+      return Result.failure(SecurityException("Only verified active administrators can delete notification campaigns."))
+    }
+
+    val cleanCampaignId = campaignId.trim()
+    if (!Regex("^[a-zA-Z0-9_-]{3,128}$").matches(cleanCampaignId)) {
+      return Result.failure(IllegalArgumentException("Invalid campaign ID."))
+    }
+
+    return withCampaignMutex(cleanCampaignId) {
+      val localCampaign = _campaigns.value.firstOrNull { it.id == cleanCampaignId }
+      if (localCampaign?.status == NotificationCampaignStatus.PROCESSING) {
+        return@withCampaignMutex Result.failure(
+          IllegalStateException("Campaign is currently PROCESSING and cannot be deleted. Wait for completion or recover stale processing first.")
+        )
+      }
+
+      // Always cancel local retries and auto-recovery before attempting deletion.
+      cancelPendingCampaignAutomation(cleanCampaignId)
+
+      if (!isCloudModeActive) {
+        var removedInbox = 0
+        synchronized(localInboxByUid) {
+          localInboxByUid.forEach { (_, inbox) ->
+            if (inbox.remove(cleanCampaignId) != null) {
+              removedInbox += 1
+            } else {
+              val matchingKeys = inbox.filterValues { it.campaignId == cleanCampaignId }.keys.toList()
+              matchingKeys.forEach { key ->
+                if (inbox.remove(key) != null) removedInbox += 1
+              }
+            }
+          }
+        }
+        onProgress?.invoke(removedInbox)
+        _userNotifications.update { list -> list.filterNot { it.campaignId == cleanCampaignId } }
+        _campaigns.update { list -> list.filterNot { it.id == cleanCampaignId } }
+        return@withCampaignMutex Result.success(
+          PushCampaignDeleteResult.Deleted(
+            campaignId = cleanCampaignId,
+            deletedInboxCount = removedInbox,
+            batchesExecuted = if (removedInbox > 0) 1 else 0,
+            message = if (removedInbox > 0) {
+              "Deleted campaign and $removedInbox recipient inbox notification(s)."
+            } else {
+              "Deleted campaign from history."
+            }
+          )
+        )
+      }
+
+      val authUid = authUidProvider()
+      if (authUid.isNullOrBlank() || authUid != actor.id) {
+        return@withCampaignMutex Result.failure(
+          SecurityException("Administrator authentication session does not match active profile.")
+        )
+      }
+
+      var tokenRetried = false
+      var latestDeletedCount = localCampaign?.deleteDeletedCount ?: 0
+      var totalBatches = 0
+
+      // Mark locally as DELETING while server batches run so Retry/Auto-recovery stay locked out
+      _campaigns.update { list ->
+        list.map { item ->
+          if (item.id == cleanCampaignId) {
+            item.copy(status = NotificationCampaignStatus.DELETING, deleteLastError = null)
+          } else {
+            item
+          }
+        }
+      }
+
+      for (step in 0 until maxBatches.coerceAtLeast(1)) {
+        val idToken = fetchDispatchIdToken(cleanCampaignId, forceRefresh = tokenRetried)
+        if (idToken.isNullOrBlank()) {
+          val msg = "Missing Administrator Firebase ID token for campaign deletion."
+          _campaigns.update { list ->
+            list.map { if (it.id == cleanCampaignId) it.copy(deleteLastError = msg) else it }
+          }
+          return@withCampaignMutex Result.failure(IllegalStateException(msg))
+        }
+
+        when (val result = dispatcher.deleteCampaign(cleanCampaignId, idToken)) {
+          is PushCampaignDeleteResult.Deleted -> {
+            latestDeletedCount = maxOf(latestDeletedCount, result.deletedInboxCount)
+            onProgress?.invoke(latestDeletedCount)
+            cancelPendingCampaignAutomation(cleanCampaignId)
+            _campaigns.update { list -> list.filterNot { it.id == cleanCampaignId } }
+            return@withCampaignMutex Result.success(
+              result.copy(
+                deletedInboxCount = latestDeletedCount,
+                batchesExecuted = maxOf(totalBatches + result.batchesExecuted, result.batchesExecuted)
+              )
+            )
+          }
+
+          is PushCampaignDeleteResult.InProgress -> {
+            latestDeletedCount = maxOf(latestDeletedCount, result.deletedInboxCount)
+            totalBatches += result.batchesExecuted
+            onProgress?.invoke(latestDeletedCount)
+            _campaigns.update { list ->
+              list.map { item ->
+                if (item.id == cleanCampaignId) {
+                  item.copy(
+                    status = NotificationCampaignStatus.DELETING,
+                    deleteDeletedCount = latestDeletedCount,
+                    deleteLastError = null
+                  )
+                } else {
+                  item
+                }
+              }
+            }
+            if (step == maxBatches.coerceAtLeast(1) - 1) {
+              val msg = "Delete paused after $latestDeletedCount inbox item(s). Tap Resume Delete to finish."
+              _campaigns.update { list ->
+                list.map { if (it.id == cleanCampaignId) it.copy(deleteLastError = msg) else it }
+              }
+              return@withCampaignMutex Result.failure(IllegalStateException(msg))
+            }
+          }
+
+          is PushCampaignDeleteResult.Failed -> {
+            if (result.httpStatusCode == 401 && !tokenRetried) {
+              tokenRetried = true
+              continue
+            }
+            val updatedCount = result.deletedInboxCount?.let { maxOf(latestDeletedCount, it) } ?: latestDeletedCount
+            latestDeletedCount = updatedCount
+            if (result.deletedInboxCount != null) {
+              onProgress?.invoke(latestDeletedCount)
+            }
+            // Restore previous local status only if server rejected BEFORE entering DELETING (e.g. 409 PROCESSING)
+            val revertStatus = if (result.inDeletingState || result.deletedInboxCount != null) {
+              NotificationCampaignStatus.DELETING
+            } else {
+              localCampaign?.status ?: NotificationCampaignStatus.DELETING
+            }
+            _campaigns.update { list ->
+              list.map { item ->
+                if (item.id == cleanCampaignId) {
+                  item.copy(
+                    status = revertStatus,
+                    deleteDeletedCount = latestDeletedCount,
+                    deleteLastError = result.errorMessage
+                  )
+                } else {
+                  item
+                }
+              }
+            }
+            return@withCampaignMutex Result.failure(IllegalStateException(result.errorMessage))
+          }
+        }
+      }
+
+      Result.failure(IllegalStateException("Delete paused after $latestDeletedCount inbox item(s). Tap Resume Delete to finish."))
+    }
   }
 
   suspend fun retryCampaignSuspend(campaignId: String): Result<NotificationCampaign> {
@@ -2364,8 +2867,29 @@ class PushNotificationRepository(
       return Result.failure(SecurityException("Access denied: Only verified active administrators can retry notification campaigns."))
     }
 
-    return withCampaignMutex(campaignId) {
+    val cleanCampaignId = campaignId.trim()
+    if (!Regex("^[A-Za-z0-9_-]{3,128}$").matches(cleanCampaignId)) {
+      return Result.failure(IllegalArgumentException("Invalid campaign ID \"$cleanCampaignId\"."))
+    }
+
+    return withCampaignMutex(cleanCampaignId) {
+      if (_campaigns.value.firstOrNull { it.id == cleanCampaignId }?.status == NotificationCampaignStatus.DELETING) {
+        return@withCampaignMutex Result.failure(
+          IllegalStateException("Campaign is being deleted and cannot be retried.")
+        )
+      }
       val backend = resolveCampaignBackend()
+      logCampaignDiagnostic(
+        level = if (isCloudModeActive && backend == null) "E" else "I",
+        event = "campaign_retry_start",
+        fields = linkedMapOf(
+          "projectId" to FirebaseConfig.PROJECT_ID,
+          "collection" to "/$COLLECTION_CAMPAIGNS",
+          "campaignId" to cleanCampaignId,
+          "isCloudModeActive" to isCloudModeActive,
+          "hasFirestoreBackend" to (backend != null)
+        )
+      )
       if (backend != null) {
         val authUid = authUidProvider()
         if (authUid.isNullOrBlank() || authUid != actor.id) {
@@ -2381,20 +2905,47 @@ class PushNotificationRepository(
         }
 
         var tokenRetried = false
+        var stage = "check"
         while (true) {
           try {
+            stage = "check"
             val remoteExisting = withTimeout(campaignReadTimeoutMs) {
-              backend.getServerCampaign(campaignId)
-            } ?: return@withCampaignMutex Result.failure(
-              IllegalArgumentException("Campaign $campaignId not found in Cloud Firestore.")
+              backend.getServerCampaign(cleanCampaignId)
+            }
+            val matchesId = remoteExisting != null && remoteExisting.id == cleanCampaignId
+            logCampaignDiagnostic(
+              level = if (matchesId) "I" else "E",
+              event = "campaign_retry_server_check",
+              fields = linkedMapOf(
+                "projectId" to FirebaseConfig.PROJECT_ID,
+                "collection" to "/$COLLECTION_CAMPAIGNS",
+                "campaignId" to cleanCampaignId,
+                "found" to (remoteExisting != null),
+                "returnedId" to (remoteExisting?.id ?: "null"),
+                "status" to (remoteExisting?.status?.key ?: "null"),
+                "attemptCount" to (remoteExisting?.attemptCount ?: -1),
+                "matchesId" to matchesId
+              )
             )
+            if (remoteExisting == null) {
+              return@withCampaignMutex Result.failure(
+                IllegalArgumentException("Campaign $cleanCampaignId not found in Cloud Firestore.")
+              )
+            }
+            if (!matchesId) {
+              return@withCampaignMutex Result.failure(
+                IllegalStateException(
+                  "Campaign ID mismatch on Source.SERVER lookup (requested=$cleanCampaignId, returned=${remoteExisting.id}, project=${FirebaseConfig.PROJECT_ID}). Dispatch aborted."
+                )
+              )
+            }
 
             upsertCampaignInState(mergeWithLocalDiagnostics(remoteExisting))
 
             if (remoteExisting.status == NotificationCampaignStatus.ACCEPTED_BY_FCM) {
-              Log.i(TAG, "Retry skipped for campaign $campaignId: already ACCEPTED_BY_FCM on server.")
-              localDispatchDiagnostics.remove(campaignId)
-              clearAutoNotificationFailure(campaignId)
+              Log.i(TAG, "Retry skipped for campaign $cleanCampaignId: already ACCEPTED_BY_FCM on server.")
+              localDispatchDiagnostics.remove(cleanCampaignId)
+              clearAutoNotificationFailure(cleanCampaignId)
               return@withCampaignMutex Result.success(remoteExisting)
             }
             if (remoteExisting.status == NotificationCampaignStatus.PROCESSING) {
@@ -2408,24 +2959,49 @@ class PushNotificationRepository(
               }
               Log.w(
                 TAG,
-                "Campaign $campaignId is stale PROCESSING (${elapsedMs / 1000}s >= 90s); allowing safe Worker recovery dispatch."
+                "Campaign $cleanCampaignId is stale PROCESSING (${elapsedMs / 1000}s >= 90s); allowing safe Worker recovery dispatch."
               )
             }
 
+            stage = "dispatch"
             val dispatched = retryExistingCloudCampaignSuspend(backend, remoteExisting)
             syncFailureStateAfterManualRetry(dispatched)
             return@withCampaignMutex Result.success(dispatched)
           } catch (ce: TimeoutCancellationException) {
             val msg = "[TIMEOUT] Timed out retrying notification campaign in Cloud Firestore. Check your internet connection and tap Retry."
-            Log.e(TAG, "$msg | campaignId=$campaignId", ce)
+            logCampaignDiagnostic(
+              level = "E",
+              event = "campaign_retry_timeout",
+              fields = linkedMapOf(
+                "projectId" to FirebaseConfig.PROJECT_ID,
+                "collection" to "/$COLLECTION_CAMPAIGNS",
+                "campaignId" to cleanCampaignId,
+                "stage" to stage
+              ),
+              throwable = ce
+            )
             return@withCampaignMutex Result.failure(Exception(msg, ce))
           } catch (ce: CancellationException) {
             throw ce
           } catch (fse: FirebaseFirestoreException) {
+            logCampaignDiagnostic(
+              level = "E",
+              event = "campaign_retry_firestore_error",
+              fields = linkedMapOf(
+                "projectId" to FirebaseConfig.PROJECT_ID,
+                "collection" to "/$COLLECTION_CAMPAIGNS",
+                "campaignId" to cleanCampaignId,
+                "stage" to stage,
+                "exceptionClass" to fse::class.java.simpleName,
+                "errorCode" to fse.code.name,
+                "message" to fse.message
+              ),
+              throwable = fse
+            )
             if (isAuthOrPermissionError(fse) && !tokenRetried) {
               tokenRetried = true
               if (backend.refreshAuthToken()) {
-                Log.i(TAG, "Refreshed Firebase ID token after ${fse.code.name}; retrying campaign $campaignId")
+                Log.i(TAG, "Refreshed Firebase ID token after ${fse.code.name}; retrying campaign $cleanCampaignId")
                 continue
               }
             }
@@ -2437,13 +3013,19 @@ class PushNotificationRepository(
               isActiveAdmin = true,
               operation = "retry"
             )
-            Log.e(TAG, "${diag.logMessage} | campaignId=$campaignId | cause=${fse.message}", fse)
+            Log.e(TAG, "${diag.logMessage} | campaignId=$cleanCampaignId | cause=${sanitizeCampaignDiagnosticMessage(fse.message)}", fse)
             return@withCampaignMutex Result.failure(Exception(diag.userFacingMessage, fse))
           } catch (e: Exception) {
-            Log.e(TAG, "Failed retrying campaign $campaignId: ${e.message}", e)
+            Log.e(TAG, "Failed retrying campaign $cleanCampaignId: ${sanitizeCampaignDiagnosticMessage(e.message)}", e)
             return@withCampaignMutex Result.failure(e)
           }
         }
+      }
+
+      if (isCloudModeActive) {
+        val msg = "Cloud Firestore is unavailable for project ${FirebaseConfig.PROJECT_ID}; cannot verify or retry campaign \"$cleanCampaignId\" in /$COLLECTION_CAMPAIGNS. Dispatch aborted."
+        Log.e(TAG, msg)
+        return@withCampaignMutex Result.failure(IllegalStateException(msg))
       }
 
       val existing = _campaigns.value.find { it.id == campaignId }
@@ -2511,6 +3093,7 @@ class PushNotificationRepository(
         }
       }
       NotificationCampaignStatus.QUEUED -> Unit
+      NotificationCampaignStatus.DELETING -> cancelPendingCampaignAutomation(campaign.id)
     }
   }
 
@@ -2552,7 +3135,7 @@ class PushNotificationRepository(
       return Result.failure(SecurityException("Access denied: Only verified active administrators can recover notification campaigns."))
     }
 
-    if (useCloudBackend && !FirebaseConfig.isPushNotificationDispatchConfigured()) {
+    if (isCloudModeActive && !FirebaseConfig.isPushNotificationDispatchConfigured()) {
       return Result.failure(
         IllegalStateException("Push notification Worker endpoint is not configured yet.")
       )
@@ -2620,6 +3203,7 @@ class PushNotificationRepository(
           NotificationCampaignStatus.BACKEND_NOT_CONFIGURED -> {
             raw.hasMoreRecipients || (includeFailedAutomatic && raw.isAutomatic)
           }
+          NotificationCampaignStatus.DELETING -> false
         }
       }
 
@@ -2660,7 +3244,7 @@ class PushNotificationRepository(
   }
 
   internal fun upsertLocalCampaignForTesting(campaign: NotificationCampaign) {
-    if (useCloudBackend) return
+    if (isCloudModeActive) return
     upsertCampaignInState(campaign)
   }
 
@@ -2670,7 +3254,7 @@ class PushNotificationRepository(
     if (!actor.isActive || actor.role != UserRole.ADMIN) {
       return "Active verified Administrator authorization required to dispatch push notifications."
     }
-    if (useCloudBackend) {
+    if (isCloudModeActive) {
       val authUid = authUidProvider()
       if (authUid.isNullOrBlank() || authUid != actor.id) {
         return "Firebase Authentication session missing or expired; sign in again as Admin to continue."
@@ -2696,7 +3280,7 @@ class PushNotificationRepository(
         null
       }
     }
-    if (!useCloudBackend) {
+    if (!isCloudModeActive) {
       return "local-test-token"
     }
     return try {
@@ -2715,7 +3299,7 @@ class PushNotificationRepository(
     }
   }
 
-  private fun isAuthRequiredOnDispatch(): Boolean = useCloudBackend || idTokenProvider != null
+  private fun isAuthRequiredOnDispatch(): Boolean = isCloudModeActive || idTokenProvider != null
 
   private suspend fun fetchAuthoritativeCampaignState(campaignId: String): NotificationCampaign? {
     val customProvider = campaignServerStateProvider
@@ -3054,7 +3638,9 @@ class PushNotificationRepository(
             Log.i(
               TAG,
               "Worker completed campaign ${currentCampaign.id} -> ACCEPTED_BY_FCM " +
-                "(batches=${updated.batchCount}, target=${finalResult.targetUserCount}, accepted=${finalResult.fcmAcceptedCount})"
+                "(batches=${updated.batchCount}, target=${finalResult.targetUserCount}, inbox=${finalResult.inboxWrittenCount}, " +
+                "inboxStatus=${finalResult.inboxPersistenceStatus ?: "LEGACY"}, fcmStatus=${finalResult.fcmDeliveryStatus ?: "ACCEPTED_BY_FCM"}, " +
+                "accepted=${finalResult.fcmAcceptedCount}, uidSetsAligned=${finalResult.uidSetsAligned})"
             )
           } else {
             val nonAcceptedNote = finalResult.message?.takeIf { it.isNotBlank() }
@@ -3076,13 +3662,21 @@ class PushNotificationRepository(
             )
             Log.w(
               TAG,
-              "Worker finished campaign ${currentCampaign.id} -> ${finalResult.status.key}: $nonAcceptedNote"
+              "Worker finished campaign ${currentCampaign.id} -> ${finalResult.status.key} " +
+                "(inboxStatus=${finalResult.inboxPersistenceStatus ?: "LEGACY"}, fcmStatus=${finalResult.fcmDeliveryStatus ?: "UNKNOWN"}, " +
+                "inboxWriteFailed=${finalResult.inboxWriteFailedCount}, inboxUpdateFailed=${finalResult.inboxUpdateFailedCount}): $nonAcceptedNote"
             )
             val updatedWithNote = updated.copy(lastError = nonAcceptedNote)
             upsertCampaignInState(updatedWithNote)
+            if (isCloudModeActive && currentUserProvider()?.isActive == true) {
+              refreshUserNotifications()
+            }
             return updatedWithNote
           }
           upsertCampaignInState(updated)
+          if (isCloudModeActive && currentUserProvider()?.isActive == true) {
+            refreshUserNotifications()
+          }
           return updated
         }
 
@@ -3230,10 +3824,32 @@ class PushNotificationRepository(
             else -> {
               val baseServer = reconciledServer ?: currentCampaign
               val preserveHasMore = baseServer.hasMoreRecipients || currentCampaign.hasMoreRecipients
-              val errMsg = if (shouldScheduleDurableContinuation) {
-                "${finalResult.errorMessage} (Scheduled WorkManager continuation for remaining recipients.)"
+              val baseErr = if (finalResult.httpStatusCode == 404) {
+                logCampaignDiagnostic(
+                  level = "E",
+                  event = "campaign_retry_reconcile",
+                  fields = linkedMapOf(
+                    "projectId" to FirebaseConfig.PROJECT_ID,
+                    "collection" to "/$COLLECTION_CAMPAIGNS",
+                    "campaignId" to currentCampaign.id,
+                    "httpStatusCode" to 404,
+                    "reconciledFound" to (reconciledServer != null),
+                    "reconciledId" to (reconciledServer?.id ?: "null"),
+                    "reconciledStatus" to (reconciledServer?.status?.key ?: "null")
+                  )
+                )
+                if (reconciledServer == null) {
+                  "${finalResult.errorMessage} (Firestore Source.SERVER check confirmed /$COLLECTION_CAMPAIGNS/${currentCampaign.id} is missing in project ${FirebaseConfig.PROJECT_ID}.)"
+                } else {
+                  "${finalResult.errorMessage} (Android Source.SERVER still sees /$COLLECTION_CAMPAIGNS/${reconciledServer.id} status=${reconciledServer.status.key} in project ${FirebaseConfig.PROJECT_ID}; backend lookup mismatch.)"
+                }
               } else {
                 finalResult.errorMessage
+              }
+              val errMsg = if (shouldScheduleDurableContinuation) {
+                "$baseErr (Scheduled WorkManager continuation for remaining recipients.)"
+              } else {
+                baseErr
               }
               localDispatchDiagnostics[currentCampaign.id] = LocalDispatchDiagnostic(
                 campaignId = currentCampaign.id,
@@ -3470,7 +4086,9 @@ class PushNotificationRepository(
       processedAtMillis = parseTimestampMillis(doc.get("processedAt")),
       deliveryOutcome = doc.getString("deliveryOutcome"),
       hasMoreRecipients = doc.getBoolean("hasMoreRecipients") ?: false,
-      batchCount = (doc.getLong("batchCount") ?: 0L).toInt()
+      batchCount = (doc.getLong("batchCount") ?: 0L).toInt(),
+      deleteDeletedCount = (doc.getLong("deleteDeletedCount") ?: 0L).toInt(),
+      deleteLastError = doc.getString("deleteLastError")
     )
   }
 }
